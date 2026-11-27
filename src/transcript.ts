@@ -57,6 +57,21 @@ function marker(omitted: number, where: "block" | "gap"): string {
   return `[truncated: ${omitted} chars omitted${place}; do not reconstruct them from memory.]`;
 }
 
+/**
+ * A marker that fits a cap smaller than the full sentence. A cap below even
+ * `[truncated]` cannot carry a meaningful notice; the slice keeps the contract
+ * that the rendered text never exceeds the requested cap.
+ */
+function fittedMarker(omitted: number, where: "block" | "gap", maxChars: number): string {
+  const full = marker(omitted, where);
+  if (full.length <= maxChars) return full;
+  const short = `[truncated: ${omitted} chars omitted]`;
+  if (short.length <= maxChars) return short;
+  const compact = "[truncated]";
+  if (compact.length <= maxChars) return compact;
+  return compact.slice(0, Math.max(0, maxChars));
+}
+
 export function toolCallInputText(input: unknown): string {
   if (typeof input === "string") return input;
   if (input === undefined) return "";
@@ -323,8 +338,10 @@ export function renderTranscriptDetailed(
       if (omitted <= 0) return { text: clipped.text, ...stats() };
       blocksDropped += blocks.length - 1;
       noteLoss(omitted, "gap");
+      const separator = clipped.text.length > 0 ? 2 : 0;
+      const notice = fittedMarker(omitted, "gap", Math.max(0, maxTotal - clipped.text.length - separator));
       return {
-        text: [clipped.text, marker(omitted, "gap")].join("\n\n"),
+        text: clipped.text.length > 0 ? `${clipped.text}\n\n${notice}` : notice,
         ...stats(),
       };
     }
@@ -365,8 +382,11 @@ export function renderTranscriptDetailed(
   if (omitted > 0) {
     blocksDropped += dropped.filter((block) => block.length > 0).length;
     noteLoss(omitted, "gap");
+    const head = assembled.join("\n\n");
+    const separator = assembled.length > 0 ? 2 : 0;
+    const notice = fittedMarker(omitted, "gap", Math.max(0, maxTotal - head.length - separator));
     return {
-      text: [...assembled, marker(omitted, "gap")].join("\n\n"),
+      text: assembled.length > 0 ? `${head}\n\n${notice}` : notice,
       ...stats(),
     };
   }

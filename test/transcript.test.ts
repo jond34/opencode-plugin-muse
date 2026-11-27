@@ -121,6 +121,20 @@ describe("renderTranscript", () => {
     expect(text).toContain("[truncated:");
   });
 
+  test("never exceeds a cap smaller than the marker", () => {
+    const messages: unknown[] = [user("start")];
+    for (let index = 0; index < 5; index += 1) {
+      messages.push(call(`t${index}`), result(`t${index}`, { type: "text", value: "y".repeat(500) }));
+    }
+    messages.push(user("z".repeat(500)));
+    for (const cap of [10, 50, 100, 140]) {
+      const rendered = renderTranscriptDetailed(asPrompt(messages), { maxTotalChars: cap });
+      expect(rendered.text.length).toBeLessThanOrEqual(cap);
+      expect(rendered.truncated).toBe(true);
+      expect(rendered.text.startsWith("\n")).toBe(false);
+    }
+  });
+
   test("stays inside the cap when the harness note alone nearly fills it", () => {
     const messages: unknown[] = [user("go"), call("t1"), result("t1", { type: "text", value: "y" })];
     messages.push(user("follow up now"));
