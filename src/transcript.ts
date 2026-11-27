@@ -1,5 +1,5 @@
 import type { LanguageModelV3Prompt, LanguageModelV3ToolResultOutput } from "@ai-sdk/provider";
-import { toolResultContentParts, unsupportedFileNotice } from "./attachments.js";
+import { omissionStub, toolResultContentParts, unsupportedFileNotice } from "./attachments.js";
 import {
   clip,
   fittedMarker,
@@ -307,7 +307,12 @@ function toolResultUnit(id: string, name: string, status: string, body: string):
       if (body.length === 0) {
         return { text: `${open} status="${status}">\n(no content was recorded for this result)\n</tool_result>`, omitted: 0 };
       }
-      const stubBody = `[truncated: ${body.length} chars omitted] the result of "${label}" is not in this transcript; re-run the call to recover it. Do not describe its contents from memory.`;
+      const stubBody = omissionStub({
+        kind: "tool result",
+        name: label,
+        quantity: `${body.length} chars`,
+        recovery: "re-run the call",
+      });
       return { text: `${open} status="omitted">\n${stubBody}\n</tool_result>`, omitted: body.length };
     },
   };

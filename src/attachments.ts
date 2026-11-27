@@ -47,6 +47,26 @@ export function filePartToImage(part: LanguageModelV3FilePart): ImageAttachment 
   return undefined;
 }
 
+export interface OmissionStub {
+  readonly kind: "attachment" | "image" | "tool result";
+  readonly name?: string;
+  /** How much went, in chars or bytes, as a noun phrase: "1,200 chars". */
+  readonly quantity: string;
+  /** The concrete step that gets it back. Never a bare "...". */
+  readonly recovery: string;
+}
+
+/**
+ * One sentence for every loss that cannot be recovered from the text itself.
+ * It names the artefact, how much went, and the step that recovers it. It does
+ * not name a forbidden behaviour: a prohibition primes the behaviour (Q11).
+ */
+export function omissionStub(parts: OmissionStub): string {
+  const name =
+    parts.name !== undefined && parts.name.length > 0 ? ` "${parts.name}"` : "";
+  return `[omitted: the ${parts.kind}${name} is not in this transcript. ${parts.quantity} were removed at this point. To recover it, ${parts.recovery}.]`;
+}
+
 /**
  * The stub for a part Muse cannot carry. Returns `undefined` for an image,
  * which is forwarded as an attachment instead.
@@ -59,12 +79,19 @@ export function unsupportedFileNotice(part: {
   const mediaType =
     typeof part.mediaType === "string" && part.mediaType.length > 0 ? part.mediaType : "unknown";
   if (mediaType.startsWith("image/")) return undefined;
-  const name = typeof part.filename === "string" && part.filename.length > 0 ? ` ${part.filename}` : "";
+  const name =
+    typeof part.filename === "string" && part.filename.length > 0
+      ? `${part.filename} (${mediaType})`
+      : mediaType;
   let bytes: number | undefined;
   if (typeof part.data === "string") bytes = base64ByteLength(part.data);
   else if (part.data instanceof Uint8Array) bytes = part.data.length;
-  const size = bytes === undefined ? "" : `, ${formatBytes(bytes)}`;
-  return `[attachment omitted:${name} ${mediaType}${size}; this adapter cannot forward it. Do not infer its contents.]`;
+  return omissionStub({
+    kind: "attachment",
+    name,
+    quantity: bytes === undefined ? "an unmeasured amount of data" : formatBytes(bytes),
+    recovery: "ask the user to attach it again",
+  });
 }
 
 /**
@@ -100,7 +127,14 @@ export function toolResultContentParts(value: unknown): {
     }
     if (part.type === "file-url" || part.type === "file-id") {
       const what = part.type === "file-url" ? "URL reference" : "file id";
-      texts.push(`[attachment omitted: ${what}; this adapter cannot forward it. Do not infer its contents.]`);
+      texts.push(
+        omissionStub({
+          kind: "attachment",
+          name: what,
+          quantity: "an unmeasured amount of data",
+          recovery: "ask the user to attach the file again",
+        }),
+      );
     }
   }
   return { text: texts.join("\n"), images };

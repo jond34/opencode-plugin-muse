@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
 import { needsFullSeed } from "../src/language-model.js";
+import { omissionStub } from "../src/attachments.js";
 import { allImages, latestUserTurn } from "../src/prompt.js";
 import { promptHasHistory, renderTranscript, renderTranscriptDetailed } from "../src/transcript.js";
 
@@ -245,17 +246,16 @@ describe("renderTranscript", () => {
       },
     ]);
     const text = renderTranscript(prompt);
-    expect(text).toContain("[attachment omitted:");
+    expect(text).toContain("[omitted: the attachment");
     expect(text).toContain("application/pdf");
     expect(text).toContain("spec.pdf");
     expect(allImages(prompt)).toEqual([]);
     const turn = latestUserTurn(prompt)!;
-    expect(turn.text).toContain("[attachment omitted:");
+    expect(turn.text).toContain("[omitted: the attachment");
     expect(turn.images).toEqual([]);
   });
 
-  test("a non-image tool output is stubbed, not silently dropped", () => {
-    const prompt = asPrompt([
+  test("a non-image tool output is stubbed, not silently dropped", () => {    const prompt = asPrompt([
       call("t1", "pdf"),
       result(
         "t1",
@@ -270,8 +270,34 @@ describe("renderTranscript", () => {
       ),
     ]);
     const text = renderTranscript(prompt);
-    expect(text).toContain("[attachment omitted: URL reference");
+    expect(text).toContain("[omitted: the attachment \"URL reference\"");
+    expect(text).toContain("attach the file again");
     expect(allImages(prompt)).toEqual([]);
+  });
+
+  test("every stub names the artefact, the quantity, and the recovery step", () => {
+    const stubs = [
+      omissionStub({
+        kind: "tool result",
+        name: "lookup",
+        quantity: "1,200 chars",
+        recovery: "re-run the call",
+      }),
+      omissionStub({
+        kind: "attachment",
+        name: "spec.pdf (application/pdf)",
+        quantity: "9 B",
+        recovery: "ask the user to attach it again",
+      }),
+    ];
+    for (const stub of stubs) {
+      expect(stub).toContain("is not in this transcript");
+      expect(stub).toMatch(/\d/);
+      expect(stub).toContain("To recover it, ");
+      // Q11: name the recovery, never the forbidden behaviour.
+      expect(stub.toLowerCase()).not.toContain("do not");
+      expect(stub.toLowerCase()).not.toContain("don't");
+    }
   });
 
   test("the system message survives every cap, whole", () => {
