@@ -19,7 +19,7 @@ import { toolCallInputText, toolResultStatus, toolResultText } from "./transcrip
 
 export type Reconciliation = "same" | "compacted" | "diverged";
 
-function sha256(value: string): string {
+export function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 

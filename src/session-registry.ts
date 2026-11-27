@@ -99,6 +99,10 @@ export interface StepStats {
   readonly imageCount?: number;
   readonly imageBytes?: number;
   readonly budgetBasis?: "legacy" | "plan";
+  /** sha256 of the system text; never the text itself. Starts E2. */
+  readonly systemHash?: string | null;
+  /** sha256 of the agent/instruction preamble; never the text itself. */
+  readonly preambleHash?: string | null;
   readonly hostFingerprint: string | null;
   /**
    * Wall ms from the `turn/start` send to its ack, as this step waited; a
@@ -717,6 +721,8 @@ export class LiveSession {
       ...(this.stepStats.imageCount === undefined ? {} : { imageCount: this.stepStats.imageCount }),
       ...(this.stepStats.imageBytes === undefined ? {} : { imageBytes: this.stepStats.imageBytes }),
       ...(this.stepStats.budgetBasis === undefined ? {} : { budgetBasis: this.stepStats.budgetBasis }),
+      ...(this.stepStats.systemHash === undefined ? {} : { systemHash: this.stepStats.systemHash }),
+      ...(this.stepStats.preambleHash === undefined ? {} : { preambleHash: this.stepStats.preambleHash }),
       hostFingerprint: this.stepStats.hostFingerprint,
       // Read-and-reset here, not at `beginStep`: a parked step writes no row, so
       // its fills belong to the next row that is. A row can therefore cover

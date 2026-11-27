@@ -56,6 +56,10 @@ export interface UsageEntry {
   readonly imageBytes?: number;
   /** How the replay budget was derived. `legacy` is the fixed 120k/8k pair. */
   readonly budgetBasis?: "legacy" | "plan";
+  /** sha256 of the system text. Never the text itself; used for E2 churn. */
+  readonly systemHash?: string | null;
+  /** sha256 of the agent/instruction preamble. Never the text itself. */
+  readonly preambleHash?: string | null;
   readonly hostFingerprint?: string | null;
   /** Wall ms from the `turn/start` send to its ack; includes a replay. Absent when the step steered. */
   readonly admitMs?: number;

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { appendFileSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -145,6 +145,41 @@ describe("usage ledger", () => {
     expect(summary.turns).toBe(1);
     expect(summary.historyRows).toBe(0);
     expect(summary.seedReasons).toBe(0);
+  });
+
+  test("records omission and image counters, and hashes without text", async () => {
+    const env = tempEnv();
+    await appendUsage(
+      entry({
+        truncated: true,
+        truncationKind: "mixed",
+        markers: 2,
+        charsOmitted: 3_100,
+        blocksDropped: 4,
+        imageCount: 2,
+        imageBytes: 2_048,
+        budgetBasis: "legacy",
+        systemHash: "a".repeat(64),
+        preambleHash: "b".repeat(64),
+      }),
+      env,
+    );
+    const row = JSON.parse(
+      readFileSync(ledgerPath(new Date("2026-11-19T12:00:00.000Z"), env), "utf8").trim(),
+    );
+    expect(row).toMatchObject({
+      truncated: true,
+      truncationKind: "mixed",
+      markers: 2,
+      charsOmitted: 3_100,
+      blocksDropped: 4,
+      imageCount: 2,
+      imageBytes: 2_048,
+      budgetBasis: "legacy",
+      systemHash: "a".repeat(64),
+      preambleHash: "b".repeat(64),
+    });
+    expect(Object.keys(row)).not.toContain("systemText");
   });
 
   test("a write failure is swallowed", async () => {

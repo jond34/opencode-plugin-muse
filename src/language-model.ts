@@ -8,8 +8,14 @@ import type {
 } from "@ai-sdk/provider";
 import type { HarnessToolResult } from "./contract/index.js";
 import { base64ByteLength, toolResultContentParts } from "./attachments.js";
+import { legacyBudgetPlan } from "./context-budget.js";
 import { resolveEffort, type ModelEffort } from "./effort.js";
-import { fingerprintTranscript, findCompactionFingerprint, reconcileTranscript } from "./fingerprint.js";
+import {
+  fingerprintTranscript,
+  findCompactionFingerprint,
+  reconcileTranscript,
+  sha256,
+} from "./fingerprint.js";
 import { nativeHistoryEnabled } from "./flags.js";
 import { decideHistory, isToolOnlyRewrite } from "./history.js";
 import type { LiveSession, MuseSessionRegistry, ToolDefinition } from "./session-registry.js";
@@ -459,6 +465,11 @@ export class MuseLanguageModel implements LanguageModelV3 {
 
     live.promptLength = options.prompt.length;
     await this.registry.rememberTranscript(sessionID, fingerprints);
+    const budget = legacyBudgetPlan();
+    const systemText = options.prompt
+      .filter((message) => message.role === "system")
+      .map((message) => (typeof message.content === "string" ? message.content : ""))
+      .join("\n\n");
     const stepStats = {
       renderedChars: (seedFull ? rendered.text : turn?.text ?? "").length,
       promptMessages: options.prompt.length,
@@ -470,7 +481,9 @@ export class MuseLanguageModel implements LanguageModelV3 {
       blocksDropped: rendered.blocksDropped,
       imageCount,
       imageBytes,
-      budgetBasis: "legacy" as const,
+      budgetBasis: budget.basis,
+      systemHash: systemText.length > 0 ? sha256(systemText) : null,
+      preambleHash: preamble.length > 0 ? sha256(preamble) : null,
       hostFingerprint: this.registry.hostFingerprint,
       ...(admitMs === undefined ? {} : { admitMs }),
     };
