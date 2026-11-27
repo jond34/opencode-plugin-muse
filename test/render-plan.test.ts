@@ -149,7 +149,7 @@ describe("T1: the plan keeps the newest turn and discloses every loss", () => {
     const rendered = renderTranscriptDetailed(prompt, { maxTotalChars: 0 });
     expect(rendered.text).toBe("");
     expect(rendered.markers).toBe(0);
-    expect(rendered.truncated).toBe(false);
+    expect(rendered.truncated).toBe(true);
     expect(rendered.budgetUnachievable).toBe(true);
     expect(rendered.charsOmitted).toBeGreaterThan(0);
   });
@@ -168,7 +168,7 @@ describe("T1: the plan keeps the newest turn and discloses every loss", () => {
 
     const tiny = renderTranscriptDetailed(prompt, { maxTotalChars: 3 });
     expect(tiny.text.length).toBeLessThanOrEqual(3);
-    expect(tiny.truncated).toBe(false);
+    expect(tiny.truncated).toBe(true);
     expect(tiny.markers).toBe(0);
     expect(tiny.budgetUnachievable).toBe(true);
   });
@@ -240,7 +240,7 @@ describe("T1: the render honours the cap and discloses exactly what it omits", (
           maxToolResultChars: 150,
         });
         expect(rendered.text.length).toBeLessThanOrEqual(cap);
-        expect(rendered.truncated).toBe(rendered.markers > 0);
+        expect(rendered.truncated).toBe(rendered.markers > 0 || rendered.budgetUnachievable);
         expect(markerLines(rendered)).toBe(rendered.markers);
         expect(rendered.blockMarkers + rendered.gapMarkers).toBe(rendered.markers);
       }),

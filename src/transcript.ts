@@ -491,7 +491,10 @@ function renderWithPlan(prompt: LanguageModelV3Prompt, options: RenderOptions): 
   return {
     text: plan.parts.join("\n\n"),
     toolBlocks: plan.toolBlocks,
-    truncated: plan.markers > 0,
+    // A starved cap can lose content without room for a marker; the loss is
+    // still a loss, so `truncated` is true and `budgetUnachievable` says why it
+    // could not be disclosed in-band.
+    truncated: plan.markers > 0 || plan.budgetUnachievable,
     markers: plan.markers,
     blockMarkers: plan.blockMarkers,
     gapMarkers: plan.gapMarkers,
