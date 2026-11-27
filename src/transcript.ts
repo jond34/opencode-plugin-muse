@@ -51,6 +51,9 @@ const EMPTY_RENDER: TranscriptRender = {
   charsOmitted: 0,
   blocksDropped: 0,
   truncationKind: "none",
+  // Present, not absent: a consumer comparing the field to `false` must not
+  // see "nothing was lost" as "unknown".
+  budgetUnachievable: false,
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {

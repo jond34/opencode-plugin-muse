@@ -145,6 +145,14 @@ describe("T1: the plan keeps the newest turn and discloses every loss", () => {
     );
   });
 
+  test("an empty transcript is an explicit clean render", () => {
+    const rendered = renderTranscriptDetailed(asPrompt([]), { maxTotalChars: 0 });
+    expect(rendered.text).toBe("");
+    expect(rendered.truncated).toBe(false);
+    expect(rendered.markers).toBe(0);
+    expect(rendered.budgetUnachievable).toBe(false);
+  });
+
   test("a cap too small for any notice is reported, not rendered as a quiet empty body", () => {
     const prompt = conversation([["old", "x"]], "newest question");
     const rendered = renderTranscriptDetailed(prompt, { maxTotalChars: 0 });
