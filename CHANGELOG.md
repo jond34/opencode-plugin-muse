@@ -12,6 +12,21 @@
 
 ### Fixed
 
+- A replay never drops the system message. It is rendered first, whole, and is
+  not counted against the replay budget; the cap governs replayable history.
+  Previously a long final question could evict the instructions that govern the
+  turn.
+- `toolBlocks` and the harness note describe the transcript that was sent, not
+  the one assembled before the cap. A capped replay with no surviving tool block
+  no longer claims that authoritative results are present below.
+- Two tool calls or results that reuse an id with different content are kept,
+  the second under `id~2`, with a note naming the reuse. A literal replay
+  duplicate is still rendered once.
+- The harness note is dropped before any conversation content and is no longer
+  counted in `charsOmitted`, because losing framing loses no content.
+
+### Fixed
+
 - Tool-result images are no longer lost on a reseed. They are collected with
   user attachments and named in the tool-result body, so the model can tell
   which call produced the image.

@@ -69,4 +69,18 @@ describe("renderTranscript invariants", () => {
       { numRuns: 200 },
     );
   });
+
+  test("the system message is always present, whole, at any cap", () => {
+    fc.assert(
+      fc.property(promptArb, fc.string({ minLength: 1, maxLength: 200 }), fc.integer({ min: 0, max: 1_000 }), (prompt, system, cap) => {
+        const withSystem = [{ role: "system", content: system }, ...prompt] as unknown as LanguageModelV3Prompt;
+        const rendered = renderTranscriptDetailed(withSystem, {
+          maxTotalChars: cap,
+          maxToolResultChars: 200,
+        });
+        expect(rendered.text.startsWith(system)).toBe(true);
+      }),
+      { numRuns: 150 },
+    );
+  });
 });

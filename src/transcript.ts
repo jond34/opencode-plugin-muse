@@ -174,22 +174,51 @@ function userContentText(content: unknown): string {
  * Render a prompt as the text body of a fresh Muse turn, with its shape.
  *
  * Order is the prompt's order; nothing is regrouped. Tool calls and results are
- * paired by their ids, and a repeated id is rendered once. Long outputs are
- * capped per block and again for the whole transcript, always with an explicit
- * omission marker. The newest user message is kept even when the rest of the
- * budget is gone: it is the request the turn exists to answer.
+ * paired by their ids; a repeated id with identical content is rendered once,
+ * and one with different content is renamed and named rather than collapsed.
+ * Long outputs are capped per block and again for the whole transcript, always
+ * with an explicit omission marker. The newest user message is kept even when
+ * the rest of the budget is gone: it is the request the turn exists to answer.
+ *
+ * System messages are rendered first and never counted against the replay
+ * budget. They govern the turn, so evicting them is the same failure as losing
+ * the newest question; the cap applies to replayable history. A system prompt
+ * larger than the whole cap is still emitted whole, which is the one case where
+ * the output may exceed `maxTotalChars`.
  */
 export function renderTranscriptDetailed(
   prompt: LanguageModelV3Prompt,
   options: RenderOptions = {},
 ): TranscriptRender {
+  const systemBlocks = prompt
+    .filter((message) => message.role === "system")
+    .map((message) => message.content)
+    .filter((content) => content.length > 0);
+  if (systemBlocks.length === 0) return renderReplay(prompt, options);
+
+  const systemText = systemBlocks.join("\n\n");
+  const maxTotal = Math.max(0, options.maxTotalChars ?? DEFAULT_MAX_TOTAL_CHARS);
+  const rest = renderReplay(
+    prompt.filter((message) => message.role !== "system"),
+    { ...options, maxTotalChars: Math.max(0, maxTotal - systemText.length - 2) },
+  );
+  return {
+    ...rest,
+    text: rest.text.length > 0 ? `${systemText}\n\n${rest.text}` : systemText,
+  };
+}
+
+function renderReplay(prompt: LanguageModelV3Prompt, options: RenderOptions): TranscriptRender {
   const maxToolResult = Math.max(0, options.maxToolResultChars ?? DEFAULT_MAX_TOOL_RESULT_CHARS);
   const maxTotal = Math.max(0, options.maxTotalChars ?? DEFAULT_MAX_TOTAL_CHARS);
 
   const blocks: string[] = [];
+  /** Parallel to `blocks`; true when the block is a tool call or result. */
+  const isToolBlock: boolean[] = [];
   const userIndices: number[] = [];
-  const seenCalls = new Set<string>();
-  const seenResults = new Set<string>();
+  /** id -> serialized content, so a duplicate can be compared, not just skipped. */
+  const seenCalls = new Map<string, string>();
+  const seenResults = new Map<string, string>();
   let toolBlocks = 0;
   let markers = 0;
   let charsOmitted = 0;
@@ -204,14 +233,43 @@ export function renderTranscriptDetailed(
     else gapMarkers += 1;
   };
 
+  const pushBlock = (text: string, tool: boolean): void => {
+    blocks.push(text);
+    isToolBlock.push(tool);
+  };
+
+  /** A free `id~2`, `id~3`, … so a divergent duplicate keeps its content. */
+  const alias = (id: string, seen: Map<string, string>): string => {
+    for (let index = 2; ; index += 1) {
+      const candidate = `${id}~${index}`;
+      if (!seen.has(candidate)) return candidate;
+    }
+  };
+
   const pushResult = (record: Record<string, unknown>): void => {
-    const id = typeof record.toolCallId === "string" ? record.toolCallId : "";
-    if (id.length > 0 && seenResults.has(id)) return;
-    if (id.length > 0) seenResults.add(id);
+    const rawId = typeof record.toolCallId === "string" ? record.toolCallId : "";
     const name = typeof record.toolName === "string" ? record.toolName : "";
     const output = record.output;
     const status = toolResultStatus(output);
     const raw = toolResultText(output);
+    const signature = `${status}\u0000${raw}`;
+    let id = rawId;
+    if (rawId.length > 0) {
+      const prior = seenResults.get(rawId);
+      if (prior !== undefined) {
+        // A literal replay duplicate carries nothing new; a divergent one does,
+        // and deduping first-wins would make a fork or rewind invisible.
+        if (prior === signature) return;
+        id = alias(rawId, seenResults);
+        pushBlock(
+          `[note: a second tool_result reused id "${rawId}"; it is kept as "${id}" so its content is not lost.]`,
+          false,
+        );
+        seenResults.set(id, signature);
+      } else {
+        seenResults.set(rawId, signature);
+      }
+    }
     const clipped = clip(raw, maxToolResult);
     let body: string;
     if (raw.trim().length === 0) {
@@ -224,22 +282,19 @@ export function renderTranscriptDetailed(
     } else {
       body = clipped.text;
     }
-    blocks.push(
+    pushBlock(
       `<tool_result id="${escapeAttribute(id)}" name="${escapeAttribute(name)}" status="${status}">\n${body}\n</tool_result>`,
+      true,
     );
     toolBlocks += 1;
   };
 
   for (const message of prompt) {
-    if (message.role === "system") {
-      if (message.content.length > 0) blocks.push(message.content);
-      continue;
-    }
     if (message.role === "user") {
       const text = userContentText(message.content);
       if (text.length > 0) {
         userIndices.push(blocks.length);
-        blocks.push(text);
+        pushBlock(text, false);
       }
       continue;
     }
@@ -253,22 +308,37 @@ export function renderTranscriptDetailed(
     for (const part of message.content) {
       if (!isRecord(part)) continue;
       if (part.type === "text" && typeof part.text === "string") {
-        if (part.text.length > 0) blocks.push(part.text);
+        if (part.text.length > 0) pushBlock(part.text, false);
         continue;
       }
       if (part.type === "tool-call") {
-        const id = typeof part.toolCallId === "string" ? part.toolCallId : "";
-        if (id.length > 0 && seenCalls.has(id)) continue;
-        if (id.length > 0) seenCalls.add(id);
+        const rawId = typeof part.toolCallId === "string" ? part.toolCallId : "";
         const name = typeof part.toolName === "string" ? part.toolName : "";
-        const clipped = clip(toolCallInputText(part.input), maxToolResult);
+        const inputText = toolCallInputText(part.input);
+        let id = rawId;
+        if (rawId.length > 0) {
+          const prior = seenCalls.get(rawId);
+          if (prior !== undefined) {
+            if (prior === inputText) continue;
+            id = alias(rawId, seenCalls);
+            pushBlock(
+              `[note: a second tool_call reused id "${rawId}"; it is kept as "${id}" so its content is not lost.]`,
+              false,
+            );
+            seenCalls.set(id, inputText);
+          } else {
+            seenCalls.set(rawId, inputText);
+          }
+        }
+        const clipped = clip(inputText, maxToolResult);
         let body = clipped.text;
         if (clipped.omitted > 0) {
           body = `${marker(clipped.omitted, "block")}\n${clipped.text}`;
           noteLoss(clipped.omitted, "block");
         }
-        blocks.push(
+        pushBlock(
           `<tool_call id="${escapeAttribute(id)}" name="${escapeAttribute(name)}">${body}</tool_call>`,
+          true,
         );
         toolBlocks += 1;
         continue;
@@ -277,22 +347,34 @@ export function renderTranscriptDetailed(
     }
   }
 
-  const head = toolBlocks > 0 ? [HARNESS_NOTE] : [];
+  const totalToolBlocks = toolBlocks;
+  const head = totalToolBlocks > 0 ? [HARNESS_NOTE] : [];
   const headSize = head.reduce((sum, part, index) => sum + part.length + (index > 0 ? 2 : 0), 0);
-  // Reserve room for the omission marker so the result stays inside the cap.
-  const effectiveMax = Math.max(0, maxTotal - MARKER_RESERVE);
 
-  const headFits = headSize <= effectiveMax;
-  const assembled: string[] = headFits ? [...head] : [];
-  let used = headFits ? headSize : 0;
-  let included = 0;
-  for (const block of blocks) {
-    const separator = assembled.length > 0 ? 2 : 0;
-    if (used + separator + block.length > effectiveMax) break;
-    assembled.push(block);
-    used += separator + block.length;
-    included += 1;
+  const assemble = (budget: number): { parts: string[]; count: number; headFits: boolean } => {
+    const fitsHead = headSize <= budget;
+    const parts: string[] = fitsHead ? [...head] : [];
+    let size = fitsHead ? headSize : 0;
+    let count = 0;
+    for (const block of blocks) {
+      const separator = parts.length > 0 ? 2 : 0;
+      if (size + separator + block.length > budget) break;
+      parts.push(block);
+      size += separator + block.length;
+      count += 1;
+    }
+    return { parts, count, headFits: fitsHead };
+  };
+
+  // Use the whole cap while everything fits; only once something must be
+  // omitted does room get reserved for the marker that will disclose it.
+  let effectiveMax = maxTotal;
+  let plan = assemble(effectiveMax);
+  if (plan.count < blocks.length) {
+    effectiveMax = Math.max(0, maxTotal - MARKER_RESERVE);
+    plan = assemble(effectiveMax);
   }
+  const { parts: assembled, count: included } = plan;
 
   const kindOf = (): TruncationKind =>
     gapMarkers > 0 && blockMarkers > 0
@@ -302,18 +384,36 @@ export function renderTranscriptDetailed(
         : blockMarkers > 0
           ? "block"
           : "none";
-  const stats = () => ({
-    toolBlocks,
-    truncated: markers > 0,
-    markers,
-    charsOmitted,
-    blocksDropped,
-    truncationKind: kindOf(),
-  });
 
-  if (included === blocks.length) {
-    return { text: assembled.join("\n\n"), ...stats() };
-  }
+  /** Tool blocks actually present in `blocks[from, to)`. */
+  const toolBlocksIn = (from: number, to: number): number => {
+    let count = 0;
+    for (let index = from; index < to && index < isToolBlock.length; index += 1) {
+      if (isToolBlock[index]) count += 1;
+    }
+    return count;
+  };
+
+  /**
+   * Join and report. `toolBlocks` is derived from the kept blocks, never from
+   * the pre-cap count, because the harness note and the ledger both assert that
+   * the results below are present. When no tool block survived, the note has
+   * nothing to describe and is dropped rather than left as a false claim.
+   */
+  const emit = (parts: string[], keptToolBlocks: number): TranscriptRender => {
+    const kept = keptToolBlocks > 0 ? parts : parts.filter((part, index) => !(index === 0 && part === HARNESS_NOTE));
+    return {
+      text: kept.join("\n\n"),
+      toolBlocks: keptToolBlocks,
+      truncated: markers > 0,
+      markers,
+      charsOmitted,
+      blocksDropped,
+      truncationKind: kindOf(),
+    };
+  };
+
+  if (included === blocks.length) return emit(assembled, totalToolBlocks);
 
   const newestUserIndex =
     userIndices.length > 0 ? userIndices[userIndices.length - 1]! : undefined;
@@ -329,24 +429,21 @@ export function renderTranscriptDetailed(
     if (room < 0) {
       const clipped = clip(newestUser, Math.max(0, effectiveMax - 2));
       const omitted =
-        headSize +
         blocks
           .slice(included, newestUserIndex)
           .reduce((sum, block) => sum + block.length, 0) +
         droppedAfter +
         clipped.omitted;
-      if (omitted <= 0) return { text: clipped.text, ...stats() };
+      if (omitted <= 0) return emit([clipped.text], 0);
       blocksDropped += blocks.length - 1;
       noteLoss(omitted, "gap");
       const separator = clipped.text.length > 0 ? 2 : 0;
       const notice = fittedMarker(omitted, "gap", Math.max(0, maxTotal - clipped.text.length - separator));
-      return {
-        text: clipped.text.length > 0 ? `${clipped.text}\n\n${notice}` : notice,
-        ...stats(),
-      };
+      return emit(clipped.text.length > 0 ? [clipped.text, notice] : [notice], 0);
     }
     // The harness note is helpful, but not worth the newest message's
-    // headroom; when it cannot share the room it counts as omitted content.
+    // headroom. It is framing, not conversation, so its absence is not a
+    // content loss and is not counted in `charsOmitted`.
     const prefix: string[] = [];
     let prefixUsed = 0;
     const rescueHeadFits = headSize <= room;
@@ -363,34 +460,31 @@ export function renderTranscriptDetailed(
     }
     const prefixCount = prefix.length - (rescueHeadFits ? head.length : 0);
     const omitted =
-      (rescueHeadFits ? 0 : headSize) +
       blocks
         .slice(prefixCount, newestUserIndex)
         .reduce((sum, block) => sum + block.length, 0) +
       droppedAfter;
-    if (omitted <= 0) return { text: [...prefix, newestUser].join("\n\n"), ...stats() };
+    const keptToolBlocks = toolBlocksIn(0, prefixCount);
+    if (omitted <= 0) return emit([...prefix, newestUser], keptToolBlocks);
     blocksDropped += blocks.length - prefixCount - 1;
     noteLoss(omitted, "gap");
-    return {
-      text: [...prefix, marker(omitted, "gap"), newestUser].join("\n\n"),
-      ...stats(),
-    };
+    return emit([...prefix, marker(omitted, "gap"), newestUser], keptToolBlocks);
   }
 
   const dropped = blocks.slice(included);
-  const omitted = dropped.reduce((sum, block) => sum + block.length, 0) + (headFits ? 0 : headSize);
+  const omitted = dropped.reduce((sum, block) => sum + block.length, 0);
   if (omitted > 0) {
     blocksDropped += dropped.filter((block) => block.length > 0).length;
     noteLoss(omitted, "gap");
-    const head = assembled.join("\n\n");
+    const prefixText = assembled.join("\n\n");
     const separator = assembled.length > 0 ? 2 : 0;
-    const notice = fittedMarker(omitted, "gap", Math.max(0, maxTotal - head.length - separator));
-    return {
-      text: assembled.length > 0 ? `${head}\n\n${notice}` : notice,
-      ...stats(),
-    };
+    const notice = fittedMarker(omitted, "gap", Math.max(0, maxTotal - prefixText.length - separator));
+    return emit(
+      assembled.length > 0 ? [...assembled, notice] : [notice],
+      toolBlocksIn(0, included),
+    );
   }
-  return { text: assembled.join("\n\n"), ...stats() };
+  return emit(assembled, totalToolBlocks);
 }
 
 /** The rendered text; kept as the simple entry point for importers. */

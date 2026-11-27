@@ -71,6 +71,22 @@ describe("renderTranscript", () => {
     expect(text.match(/<tool_result/g)).toHaveLength(1);
   });
 
+  test("keeps a divergent duplicate id under a new name", () => {
+    const text = renderTranscript(
+      asPrompt([
+        call("t1"),
+        result("t1", { type: "text", value: "first-result" }),
+        call("t1"),
+        result("t1", { type: "text", value: "second-result" }),
+      ]),
+    );
+    expect(text).toContain('id="t1"');
+    expect(text).toContain('id="t1~2"');
+    expect(text).toContain("first-result");
+    expect(text).toContain("second-result");
+    expect(text).toContain('reused id "t1"');
+  });
+
   test("truncates a long result with an explicit count, marker first", () => {
     const prompt = asPrompt([call("t1"), result("t1", { type: "text", value: "x".repeat(100) })]);
     const rendered = renderTranscriptDetailed(prompt, { maxToolResultChars: 10 });
@@ -135,14 +151,27 @@ describe("renderTranscript", () => {
     }
   });
 
-  test("stays inside the cap when the harness note alone nearly fills it", () => {
+  test("drops the harness note rather than the conversation when the cap is tight", () => {
     const messages: unknown[] = [user("go"), call("t1"), result("t1", { type: "text", value: "y" })];
     messages.push(user("follow up now"));
-    const text = renderTranscript(asPrompt(messages), { maxTotalChars: 170 });
-    expect(text.length).toBeLessThanOrEqual(170);
-    expect(text).toContain("follow up now");
-    expect(text).toContain("[truncated:");
-    expect(text).not.toContain("[truncated: 0 chars omitted]");
+    const rendered = renderTranscriptDetailed(asPrompt(messages), { maxTotalChars: 170 });
+    expect(rendered.text.length).toBeLessThanOrEqual(170);
+    expect(rendered.text).toContain("follow up now");
+    // The note is adapter framing, not conversation: losing it loses no
+    // content, so no marker is emitted and `truncated` stays false.
+    expect(rendered.text).not.toContain("[harness note]");
+    expect(rendered.truncated).toBe(false);
+    expect(rendered.markers).toBe(0);
+  });
+
+  test("a genuine omission still marks and stays inside the cap", () => {
+    const messages: unknown[] = [user("go"), call("t1"), result("t1", { type: "text", value: "y".repeat(400) })];
+    messages.push(user("follow up now"));
+    const rendered = renderTranscriptDetailed(asPrompt(messages), { maxTotalChars: 300 });
+    expect(rendered.text.length).toBeLessThanOrEqual(300);
+    expect(rendered.text).toContain("follow up now");
+    expect(rendered.text).toContain("[truncated:");
+    expect(rendered.truncated).toBe(true);
   });
 
   test("does not put images in the text, and keeps them available", () => {
@@ -243,6 +272,49 @@ describe("renderTranscript", () => {
     const text = renderTranscript(prompt);
     expect(text).toContain("[attachment omitted: URL reference");
     expect(allImages(prompt)).toEqual([]);
+  });
+
+  test("the system message survives every cap, whole", () => {
+    const system = { role: "system", content: "SYSTEM POLICY: never delete files" };
+    // Clip branch: the newest user turn alone is longer than the cap.
+    const clip = renderTranscript(asPrompt([system, user("Z".repeat(500))]), {
+      maxTotalChars: 120,
+    });
+    expect(clip.startsWith("SYSTEM POLICY: never delete files")).toBe(true);
+
+    // Rescue-prefix branch: room is left, but less than the system block plus
+    // the earlier turns.
+    const rescue = renderTranscript(
+      asPrompt([
+        { role: "system", content: "S".repeat(100) },
+        user("earlier turn"),
+        user("Q".repeat(50)),
+      ]),
+      { maxTotalChars: 200 },
+    );
+    expect(rescue.startsWith("S".repeat(100))).toBe(true);
+
+    // The system block is not counted against the replay budget: the history
+    // still gets its full 120 characters on top of a 20-character system block.
+    const roomy = renderTranscript(asPrompt([{ role: "system", content: "S".repeat(20) }, user("A".repeat(90))]), {
+      maxTotalChars: 120,
+    });
+    expect(roomy).toContain("A".repeat(90));
+  });
+
+  test("toolBlocks counts what is in the text, at every cap", () => {
+    const messages: unknown[] = [user("start")];
+    for (let index = 0; index < 20; index += 1) {
+      messages.push(call(`t${index}`));
+      messages.push(result(`t${index}`, { type: "text", value: "y".repeat(500) }));
+    }
+    messages.push(user("latest question"));
+    for (const cap of [0, 100, 200, 1_000, 5_000, 200_000]) {
+      const rendered = renderTranscriptDetailed(asPrompt(messages), { maxTotalChars: cap });
+      const tags = (rendered.text.match(/<tool_(?:call|result)\b/g) ?? []).length;
+      expect(rendered.toolBlocks).toBe(tags);
+      if (rendered.toolBlocks === 0) expect(rendered.text).not.toContain("[harness note]");
+    }
   });
 });
 
