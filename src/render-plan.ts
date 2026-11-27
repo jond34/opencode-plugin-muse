@@ -176,7 +176,11 @@ export function clip(text: string, limit: number): UnitRender {
  * it", which invites loops (P-8, research-v7/26). The session is the true
  * recovery path, so the marker names it and nothing more.
  */
-export function marker(omitted: number, where: "block" | "gap"): string {
+export function marker(omitted: number, where: "block" | "gap", turns?: number): string {
+  if (where === "gap" && turns !== undefined && turns > 0) {
+    const noun = turns === 1 ? "earlier turn" : "earlier turns";
+    return `[truncated: ${omitted} chars in ${turns} ${noun} omitted; the full transcript is still in this session.]`;
+  }
   const place = where === "block" ? " omitted from the end of this block" : " of earlier turns omitted";
   return `[truncated: ${omitted} chars${place}; the full transcript is still in this session.]`;
 }
@@ -203,8 +207,13 @@ export const MARKER_FLOOR = 10;
  * floor cannot carry a recognisable notice, so it carries none and the result
  * keeps the contract that the rendered text never exceeds the requested cap.
  */
-export function fittedMarker(omitted: number, where: "block" | "gap", maxChars: number): string {
-  const full = marker(omitted, where);
+export function fittedMarker(
+  omitted: number,
+  where: "block" | "gap",
+  maxChars: number,
+  turns?: number,
+): string {
+  const full = marker(omitted, where, turns);
   if (full.length <= maxChars) return full;
   const short =
     where === "block"
@@ -236,6 +245,8 @@ interface Layout {
   /** Turns strictly between the head and the tail. */
   readonly gap: readonly PlanUnit[];
   readonly gapChars: number;
+  /** How many turns the gap marker stands for; 0 means "no turn count". */
+  readonly gapTurns: number;
 }
 
 interface Reader {
@@ -306,18 +317,20 @@ function layoutFor(
   const head: PlanUnit[] = [];
   const gap: PlanUnit[] = [];
   let gapChars = 0;
+  let gapTurns = 0;
   for (let index = 0; index < tailStart; index += 1) {
     const turn = turns[index]!;
     if (index === headTurn) {
       head.push(...turn.units);
       continue;
     }
+    if (turn.units.length > 0) gapTurns += 1;
     for (const unit of turn.units) {
       gap.push(unit);
       gapChars += reader.read(unit, maxBody).text.length;
     }
   }
-  return { head, tail, gap, gapChars };
+  return { head, tail, gap, gapChars, gapTurns };
 }
 
 function appendUnits(
@@ -388,7 +401,7 @@ function buildLevel(
   if (noteText.length > 0) selection.parts.push(noteText);
   appendUnits(selection, layout.head, level, limit, maxBody, reader);
   if (layout.gapChars > 0) {
-    selection.parts.push(marker(layout.gapChars, "gap"));
+    selection.parts.push(marker(layout.gapChars, "gap", layout.gapTurns));
     selection.gapMarkers += 1;
     selection.charsOmitted += layout.gapChars;
     for (const unit of layout.gap) {
@@ -489,6 +502,14 @@ function levelFourSelection(
   const last = turns.length - 1;
   const newest = turns[last]!;
   const textUnits = newest.units.filter((unit) => unit.kind === "text");
+  // Level 4 keeps the newest turn and, when it fits, the head turn. Every turn
+  // in [0, last) that is not the head is therefore part of the gap, and the
+  // marker counts them the same way `layoutFor` does.
+  let gapTurns = 0;
+  for (let index = 0; index < last; index += 1) {
+    if (index === headTurn) continue;
+    if (turns[index]!.units.length > 0) gapTurns += 1;
+  }
   // Never a lone tool unit: a result without its call teaches the model that
   // results arrive unexplained. If the newest turn has no text, it gets the
   // marker and nothing else.
@@ -523,22 +544,22 @@ function levelFourSelection(
       // to separate the notice from; a lone marker may use the whole budget.
       const room =
         available - clipped.text.length - (clipped.text.length > 0 ? 2 : 0);
-      const notice = omitted > 0 ? fittedMarker(omitted, "gap", Math.max(0, room)) : "";
+      const notice = omitted > 0 ? fittedMarker(omitted, "gap", Math.max(0, room), gapTurns) : "";
       return { kept: clipped.text, notice, omitted };
     };
     const certain = dropped.chars > 0 || newestText.length + 2 > available;
     if (
       includeHead &&
       certain &&
-      fittedMarker(dropped.chars + newestText.length, "gap", budget).length > 0 &&
-      fittedMarker(dropped.chars + newestText.length, "gap", available).length === 0
+      fittedMarker(dropped.chars + newestText.length, "gap", budget, gapTurns).length > 0 &&
+      fittedMarker(dropped.chars + newestText.length, "gap", available, gapTurns).length === 0
     ) {
       // The head fits only by spending the room a recognisable marker needs.
       // A marker outranks a few characters of the newest question: silence is
       // the one outcome the contract forbids (Q5).
       return undefined;
     }
-    const seed = certain ? fittedMarker(dropped.chars + newestText.length, "gap", available) : "";
+    const seed = certain ? fittedMarker(dropped.chars + newestText.length, "gap", available, gapTurns) : "";
     let state = fit(Math.max(0, available - (seed.length > 0 ? seed.length + 2 : 0)));
     for (let pass = 0; pass < 3; pass += 1) {
       const room = Math.max(0, available - (state.notice.length > 0 ? state.notice.length + 2 : 0));

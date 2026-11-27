@@ -299,6 +299,14 @@ function toolCallUnit(id: string, name: string, body: string, missing = false): 
   };
 }
 
+/**
+ * P-14: what a stubbed tool result says about getting it back. Re-issuing the
+ * call is a new execution with possible side effects, not a replay of the
+ * recorded result. The session holds the output; the tool does not.
+ */
+export const TOOL_RESULT_RECOVERY =
+  "the full output is in this session; re-issuing the call runs the tool again rather than replaying the recorded result";
+
 function toolResultUnit(id: string, name: string, status: string, body: string): PlanUnit {
   const label = name.length > 0 ? name : "a tool call";
   const open = toolOutputOpen(id, name, status);
@@ -339,7 +347,9 @@ function toolResultUnit(id: string, name: string, status: string, body: string):
         kind: "tool result",
         name: label,
         quantity: `${body.length} chars`,
-        recovery: "re-run the call",
+        // P-14: re-issuing is a new execution, not a replay. The session holds
+        // the output; the tool does not.
+        recovery: TOOL_RESULT_RECOVERY,
       });
       return { text: `${toolOutputOpen(id, name, "omitted")}\n${stubBody}${close}`, omitted: body.length };
     },

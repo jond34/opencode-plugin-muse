@@ -116,6 +116,23 @@ describe("T1: the plan keeps the newest turn and discloses every loss", () => {
     expect(rendered.text.endsWith("zzz")).toBe(true);
   });
 
+  test("level 4 counts the dropped turns and not the head it kept", () => {
+    const prompt = conversation(
+      [
+        ["head", "h"],
+        ["mid1", "x".repeat(400)],
+        ["mid2", "y".repeat(400)],
+      ],
+      "z".repeat(600),
+    );
+    const rendered = renderTranscriptDetailed(prompt, { maxTotalChars: 120 });
+    expect(rendered.level).toBe(4);
+    const gap = rendered.text
+      .split("\n")
+      .find((line) => /in \d+ earlier turns? omitted/.test(line));
+    expect(gap).toMatch(/in 2 earlier turns omitted/);
+  });
+
   test("markers in the text are exactly the markers the ledger reports", () => {
     fc.assert(
       fc.property(randomPrompt, fc.integer({ min: 0, max: 2_000 }), (prompt, cap) => {
@@ -201,6 +218,23 @@ describe("T1: the plan keeps the newest turn and discloses every loss", () => {
     expect(fittedMarker(123, "gap", 95)).toBe(marker(123, "gap"));
   });
 
+  test("the gap marker counts the earlier turns it stands for", () => {
+    expect(marker(900, "gap", 1)).toBe(
+      "[truncated: 900 chars in 1 earlier turn omitted; the full transcript is still in this session.]",
+    );
+    expect(marker(900, "gap", 6)).toBe(
+      "[truncated: 900 chars in 6 earlier turns omitted; the full transcript is still in this session.]",
+    );
+    // Without turn bookkeeping the chars-only form is still truthful.
+    expect(marker(900, "gap")).toBe(
+      "[truncated: 900 chars of earlier turns omitted; the full transcript is still in this session.]",
+    );
+    // A partial block is not a gap; it never gains a turn count.
+    expect(marker(900, "block", 6)).toBe(
+      "[truncated: 900 chars omitted from the end of this block; the full transcript is still in this session.]",
+    );
+  });
+
   test("the gap marker names the session, not a recovery the reader cannot perform", () => {
     const turns: Array<[string, string]> = [];
     for (let index = 0; index < 8; index += 1) turns.push([`turn-${index}`, "y".repeat(500)]);
@@ -211,9 +245,12 @@ describe("T1: the plan keeps the newest turn and discloses every loss", () => {
 
     const gap = rendered.text
       .split("\n")
-      .find((line) => line.includes("of earlier turns omitted"));
+      .find((line) => /in \d+ earlier turns? omitted/.test(line));
     expect(gap).toBeDefined();
     expect(gap).toContain("the full transcript is still in this session.");
+    // P-13: the count is a denominator, so the reader can tell whether one
+    // turn or a whole span is missing. It is not a behaviour claim.
+    expect(gap).toMatch(/in [1-9]\d* earlier turns omitted/);
     // Re-running restores neither the dropped user turns nor the dropped
     // assistant text, and a tool call can have side effects (P-8).
     expect(rendered.text).not.toContain("re-run the tool");

@@ -3,7 +3,7 @@ import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
 import { needsFullSeed } from "../src/language-model.js";
 import { omissionStub } from "../src/attachments.js";
 import { allImages, latestUserTurn } from "../src/prompt.js";
-import { promptHasHistory, renderTranscript, renderTranscriptDetailed } from "../src/transcript.js";
+import { promptHasHistory, renderTranscript, renderTranscriptDetailed, TOOL_RESULT_RECOVERY } from "../src/transcript.js";
 
 const asPrompt = (messages: unknown[]): LanguageModelV3Prompt =>
   messages as unknown as LanguageModelV3Prompt;
@@ -301,6 +301,20 @@ describe("renderTranscript", () => {
       expect(stub.toLowerCase()).not.toContain("do not");
       expect(stub.toLowerCase()).not.toContain("don't");
     }
+  });
+
+  test("a stubbed tool result says a re-issue runs the tool again", () => {
+    const stub = omissionStub({
+      kind: "tool result",
+      name: "lookup",
+      quantity: "1,200 chars",
+      recovery: TOOL_RESULT_RECOVERY,
+    });
+    expect(stub).toContain("is in this session");
+    expect(stub).toContain("runs the tool again");
+    expect(stub).toContain("rather than replaying");
+    // The false recovery path the stub used to name (P-14).
+    expect(stub).not.toContain("re-run");
   });
 
   test("the system message survives every cap, whole", () => {
