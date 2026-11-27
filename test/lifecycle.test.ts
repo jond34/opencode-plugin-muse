@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import type { LanguageModelV3CallOptions, LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,10 +7,12 @@ import type { HarnessEvent } from "../src/contract/index.js";
 import { MuseHarnessAdapter } from "../src/adapter.js";
 import { fingerprintCompactionOutput } from "../src/fingerprint.js";
 import type { MuseNotification } from "../src/host.js";
-import { HEADERS, MuseLanguageModel, toToolResult } from "../src/language-model.js";
+import { HEADERS, MuseLanguageModel, toToolResult, type TranscriptRenderer } from "../src/language-model.js";
 import { HarnessError } from "../src/contract/index.js";
 import { MuseHarnessSession, type SessionHost } from "../src/session.js";
 import { LiveSession, MuseSessionRegistry, storeKey } from "../src/session-registry.js";
+import { renderTranscriptDetailed, type TranscriptRender } from "../src/transcript.js";
+import type { RenderMemory } from "../src/render-plan.js";
 
 const BRIDGE_TOOL = {
   type: "function" as const,
@@ -2398,6 +2400,284 @@ describe("ledger rows", () => {
       } finally {
         await first.stream.cancel().catch(() => {});
         await second?.stream.cancel().catch(() => {});
+        await registry.closeAll();
+      }
+    });
+  });
+
+  /**
+   * T5b: the seed row must say what changed, and the hash must compare the
+   * transcript, not the fragment a delta happens to ship. Every case below is
+   * driven through `doStream`, so the row is the one production writes.
+   */
+  describe("seed identity", () => {
+    /** A primary request; the prompt carries the whole conversation. */
+    function request(
+      prompt: LanguageModelV3Prompt,
+      session = "oc",
+    ): LanguageModelV3CallOptions {
+      return {
+        prompt,
+        tools: [BRIDGE_TOOL],
+        headers: {
+          [HEADERS.kind]: "primary",
+          [HEADERS.session]: session,
+          [HEADERS.directory]: "/tmp",
+        },
+      } as unknown as LanguageModelV3CallOptions;
+    }
+
+    /** One assistant reply on the native session, so the step writes a row. */
+    function complete(native: MuseHarnessSession | undefined, itemId: string): void {
+      if (native === undefined) throw new Error("the step opened no native session");
+      native.handleNotification({
+        method: "turn/started",
+        params: { turnId: "native-turn", sessionId: native.nativeSessionId },
+      } as never);
+      say(native, itemId, "ok", "ok");
+      finishTurn(native, { inputTokens: 10, outputTokens: 5 });
+    }
+
+    /** A fresh native session per open, so a rebuild does not reuse a closed one. */
+    function openingAdapter(): MuseHarnessAdapter {
+      let openings = 0;
+      return {
+        listModels: async () => [],
+        openSession: async (input: Record<string, unknown>) => {
+          const fake = fakeHost({ "turn/start": { turnId: "native-turn" } });
+          return MuseHarnessSession.fromNativeSession(
+            fake.host,
+            { sessionId: input.sessionId as string, cwd: "/tmp" },
+            `native-${openings++}`,
+          );
+        },
+      } as unknown as MuseHarnessAdapter;
+    }
+
+    /**
+     * Poll this session's rows until one matches, then return it.
+     *
+     * Rows are appended best-effort, and a finish that lands late can append a
+     * duplicate carrying the previous step's fields, so a row's position is not
+     * its identity. Tests name the row they mean and take the last match.
+     */
+    async function row(
+      directory: string,
+      session: string,
+      match: (row: Record<string, unknown>) => boolean = () => true,
+      pick: "first" | "last" = "last",
+    ): Promise<Record<string, unknown>> {
+      const file = join(
+        directory,
+        "opencode-muse",
+        `usage-${new Date().toISOString().slice(0, 10)}.jsonl`,
+      );
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        try {
+          const found = (await readFile(file, "utf8"))
+            .split("\n")
+            .filter((line) => line.trim())
+            .map((line) => JSON.parse(line) as Record<string, unknown>)
+            .filter(
+              (entry) =>
+                typeof entry.kind === "string" &&
+                entry.sessionID === session &&
+                match(entry),
+            );
+          if (found.length > 0) return pick === "first" ? found[0]! : found[found.length - 1]!;
+        } catch {
+          // Not written yet.
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      throw new Error(`no matching ledger row for ${session} in ${directory}`);
+    }
+
+    const toolPrompt = (body: string): LanguageModelV3Prompt => [
+      { role: "user", content: "run it" },
+      {
+        role: "assistant",
+        content: [{ type: "tool-call", toolCallId: "t1", toolName: "lookup", input: { q: 1 } }],
+      },
+      {
+        role: "tool",
+        content: [
+          { type: "tool-result", toolCallId: "t1", toolName: "lookup", output: { type: "text", value: body } },
+        ],
+      },
+      { role: "user", content: "continue" },
+    ];
+
+    test("an unchanged seed body is not reported as churn, even across a rebuild", async () => {
+      await withLedgerDirectory(async (directory) => {
+        const session = "oc-seed-same";
+        const registry = new MuseSessionRegistry(openingAdapter());
+        const model = new MuseLanguageModel("muse-spark-1.3", {}, registry, "muse");
+        const first = await model.doStream(request(toolPrompt(""), session));
+        let second: Awaited<ReturnType<typeof model.doStream>> | undefined;
+        try {
+          complete(registry.peek(session)?.muse, "m1");
+          // A whitespace-only change diverges in the fingerprint chain (the
+          // hash sees it) but not in the render: both bodies normalize to
+          // `(no content was returned)`. So the rebuild re-sends identical
+          // bytes, and that is churn-free even though the session changed.
+          second = await model.doStream(request(toolPrompt(" "), session));
+          complete(registry.peek(session)?.muse, "m2");
+
+          const before = await row(directory, session, () => true, "first");
+          const after = await row(directory, session, (entry) => entry.seedReason === "tool_rewrite");
+          expect(before.seedHash).toMatch(/^[0-9a-f]{64}$/);
+          expect(before.seedBasis).toBe("reconciled");
+          expect(before).not.toHaveProperty("seedChanged");
+          expect(after).toMatchObject({
+            seed: "full",
+            seedReason: "tool_rewrite",
+            seedBasis: "hash",
+            seedChanged: false,
+          });
+          expect(after.seedHash).toBe(before.seedHash);
+        } finally {
+          await first.stream.cancel().catch(() => {});
+          await second?.stream.cancel().catch(() => {});
+          await registry.closeAll();
+        }
+      });
+    });
+
+    test("a swapped tool body is churn, and the chain names the position", async () => {
+      await withLedgerDirectory(async (directory) => {
+        const session = "oc-seed-swap";
+        const registry = new MuseSessionRegistry(openingAdapter());
+        const model = new MuseLanguageModel("muse-spark-1.3", {}, registry, "muse");
+        const first = await model.doStream(request(toolPrompt("record 42"), session));
+        let second: Awaited<ReturnType<typeof model.doStream>> | undefined;
+        try {
+          complete(registry.peek(session)?.muse, "m1");
+          second = await model.doStream(request(toolPrompt("record 43"), session));
+          complete(registry.peek(session)?.muse, "m2");
+
+          const before = await row(directory, session, () => true, "first");
+          const after = await row(directory, session, (entry) => entry.seedReason === "tool_rewrite");
+          expect(after).toMatchObject({
+            seed: "full",
+            seedReason: "tool_rewrite",
+            seedBasis: "hash",
+            seedChanged: true,
+            // 0 user, 1 tool call, 2 tool result: the swapped one.
+            divergedAt: 2,
+          });
+          expect(after.seedHash).not.toBe(before.seedHash);
+        } finally {
+          await first.stream.cancel().catch(() => {});
+          await second?.stream.cancel().catch(() => {});
+          await registry.closeAll();
+        }
+      });
+    });
+
+    test("a whitespace edit to a user turn is churn", async () => {
+      await withLedgerDirectory(async (directory) => {
+        const session = "oc-seed-ws";
+        const registry = new MuseSessionRegistry(openingAdapter());
+        const model = new MuseLanguageModel("muse-spark-1.3", {}, registry, "muse");
+        const prompt = (last: string): LanguageModelV3Prompt => [
+          { role: "user", content: "hello" },
+          { role: "assistant", content: "ok" },
+          { role: "user", content: last },
+        ];
+        const first = await model.doStream(request(prompt("continue"), session));
+        let second: Awaited<ReturnType<typeof model.doStream>> | undefined;
+        try {
+          complete(registry.peek(session)?.muse, "m1");
+          second = await model.doStream(request(prompt("continue "), session));
+          complete(registry.peek(session)?.muse, "m2");
+
+          const after = await row(directory, session, (entry) => entry.seedReason === "rewrite");
+          expect(after).toMatchObject({
+            seed: "full",
+            seedReason: "rewrite",
+            seedBasis: "hash",
+            seedChanged: true,
+            divergedAt: 2,
+          });
+        } finally {
+          await first.stream.cancel().catch(() => {});
+          await second?.stream.cancel().catch(() => {});
+          await registry.closeAll();
+        }
+      });
+    });
+
+    test("a rebuild hands the next seed no seam to reuse", async () => {
+      await withLedgerDirectory(async () => {
+        const seen: Array<RenderMemory | undefined> = [];
+        const spy: TranscriptRenderer = (prompt, options) => {
+          seen.push(options?.previous);
+          return renderTranscriptDetailed(prompt, options);
+        };
+        const registry = new MuseSessionRegistry(openingAdapter());
+        const model = new MuseLanguageModel("muse-spark-1.3", {}, registry, "muse", new Map(), spy);
+        const session = "oc-seed-rebuild";
+        const prompt = (last: string): LanguageModelV3Prompt => [
+          { role: "user", content: "hello" },
+          { role: "assistant", content: "ok" },
+          { role: "user", content: last },
+        ];
+        const first = await model.doStream(request(prompt("continue"), session));
+        let second: Awaited<ReturnType<typeof model.doStream>> | undefined;
+        try {
+          complete(registry.peek(session)?.muse, "m1");
+          // The first seed chose a seam; prove it before the rebuild.
+          expect(registry.peek(session)?.renderMemory).toBeDefined();
+          second = await model.doStream(request(prompt("different"), session));
+          complete(registry.peek(session)?.muse, "m2");
+          // Both renders are full seeds. The second is undefined because the
+          // rebuild cleared it, not because it was never set.
+          expect(seen).toEqual([undefined, undefined]);
+        } finally {
+          await first.stream.cancel().catch(() => {});
+          await second?.stream.cancel().catch(() => {});
+          await registry.closeAll();
+        }
+      });
+    });
+
+    test("a fork seeds with no seam inherited from the parent", async () => {
+      const seen: Array<RenderMemory | undefined> = [];
+      const spy: TranscriptRenderer = (prompt, options) => {
+        seen.push(options?.previous);
+        return renderTranscriptDetailed(prompt, options);
+      };
+      let hostCommands: RecordedCommand[] = [];
+      const adapter = {
+        listModels: async () => [],
+        openSession: async (input: Record<string, unknown>) => {
+          const fake = fakeHost({ "turn/start": { turnId: "native-turn" } });
+          // Keep the live array: `turn/start` is recorded after this call.
+          hostCommands = fake.commands;
+          return MuseHarnessSession.fromNativeSession(
+            fake.host,
+            { sessionId: input.sessionId as string, cwd: "/tmp" },
+            `native-${input.sessionId as string}`,
+          );
+        },
+      } as unknown as MuseHarnessAdapter;
+      const registry = new MuseSessionRegistry(adapter);
+      const model = new MuseLanguageModel("muse-spark-1.3", {}, registry, "muse", new Map(), spy);
+      const prompt: LanguageModelV3Prompt = [
+        { role: "user", content: "look it up" },
+        { role: "assistant", content: "checking" },
+        { role: "user", content: "what did it say?" },
+      ];
+      const stream = await model.doStream(request(prompt, "oc-fork"));
+      try {
+        const start = hostCommands.find((entry) => entry.method === "turn/start");
+        // A fork is a new OpenCode session id, so it gets a full seed of the
+        // parent's history rather than a delta, and no seam to reuse.
+        expect(JSON.stringify(start?.params.input ?? "")).toContain("look it up");
+        expect(seen).toEqual([undefined]);
+      } finally {
+        await stream.stream.cancel().catch(() => {});
         await registry.closeAll();
       }
     });

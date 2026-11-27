@@ -60,8 +60,51 @@ export interface UsageEntry {
   readonly systemHash?: string | null;
   /** sha256 of the agent/instruction preamble. Never the text itself. */
   readonly preambleHash?: string | null;
-  /** Reseed identity: hash of the exact body sent plus prefix settings. */
+  /**
+   * The render identity of the transcript this step delivered: the hash of the
+   * body a fresh seed of the prompt would send, plus the settings that reach the
+   * provider prefix. It is recorded on delta steps too, because churn is a
+   * property of the whole conversation, not of the fragment on the wire. It is
+   * **not** a cache-hit predictor: providers key on things a byte hash cannot
+   * see. A re-sent body can still miss, and a new body can still hit.
+   */
   readonly seedHash?: string | null;
+  /** Characters in the string `seedHash` hashed: the full-seed render. */
+  readonly seedBodyChars?: number;
+  /**
+   * Whether `renderedChars` counts the tool schemas. False today: the renderer
+   * emits their JSON bodies but the schema list travels beside the body, so the
+   * two counts describe different strings and must be read as such.
+   */
+  readonly renderedCharsIncludesSchemas?: boolean;
+  /** The wire shape this step used. `msp` is Muse's native session protocol. */
+  readonly endpointShape?: "messages" | "chat" | "responses" | "msp" | "unknown";
+  /** True when an offered tool was provider-hosted rather than a local function. */
+  readonly hostedTool?: boolean;
+  /**
+   * True when this step's `seedHash` differs from the session's previous one.
+   * Absent on a step that delivered no turn. `false` after a rebuild that
+   * re-sends identical bytes: the seed material did not change, even though the
+   * native session did. That is why it is a churn signal, not a hit predictor.
+   */
+  readonly seedChanged?: boolean;
+  /** Which rule produced the reconciliation verdict: hash equality, or the chain. */
+  readonly seedBasis?: "hash" | "reconciled";
+  /** Index of the first fingerprint that differed when this step reseeded. */
+  readonly divergedAt?: number;
+  /**
+   * The layers that form the request prefix, so a cache bust can be attributed
+   * without a Merkle chain. `seedHash` says "same bytes"; this says *which
+   * layer* moved. `modelServed` is null until T8 pipes
+   * `session/tokenUsage.modelId`; it is never the requested id in disguise.
+   */
+  readonly prefixKey?: {
+    readonly modelRequested: string;
+    readonly modelServed: string | null;
+    readonly toolsHash: string;
+    readonly systemHash: string | null;
+    readonly preambleHash: string | null;
+  };
   readonly hostFingerprint?: string | null;
   /** Wall ms from the `turn/start` send to its ack; includes a replay. Absent when the step steered. */
   readonly admitMs?: number;

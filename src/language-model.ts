@@ -13,6 +13,7 @@ import { resolveEffort, type ModelEffort } from "./effort.js";
 import {
   fingerprintTranscript,
   findCompactionFingerprint,
+  firstDivergence,
   reconcileTranscript,
   seedIdentity,
   sha256,
@@ -224,6 +225,10 @@ export class MuseLanguageModel implements LanguageModelV3 {
       preamble,
     );
     let reseed = false;
+    // The identity of the last body this session sent. Captured before any
+    // rebuild: a rebuilt native session holds nothing, so it has no comparable
+    // predecessor (see `markNativeEmpty`).
+    const previousSeedHash = live.seedHash;
     const previous = [...live.transcriptFingerprints];
     const fingerprints = fingerprintTranscript(options.prompt);
     const toolOnly = isToolOnlyRewrite(previous, fingerprints);
@@ -334,6 +339,22 @@ export class MuseLanguageModel implements LanguageModelV3 {
       system: sha256(systemText),
       preamble: preamble.length > 0 ? sha256(preamble) : "",
     };
+    // The identity of the body a fresh seed of this prompt would send. It is
+    // computed on delta steps too, because "did the seed material change" is a
+    // property of the whole prompt, not of the fragment this step happens to
+    // ship. Rendering is pure; the plan is ignored so this cannot move the
+    // remembered seam on a step that does not seed.
+    const seedIdentityFor = (text: string): string =>
+      seedIdentity({
+        rendered: text,
+        model: this.modelId,
+        settings: seedSettings,
+        images: allImages(options.prompt),
+      });
+    const probeSeedIdentity = (): { identity: string; chars: number } => {
+      const probe = this.render(options.prompt, { previous: live.renderMemory });
+      return { identity: seedIdentityFor(probe.text), chars: probe.text.length };
+    };
     // A native checkpoint already holds the history. Rebuilding it here would
     // close the session Muse is holding the history in, so pressure and a
     // Muse-side compaction are not reasons to reseed.
@@ -369,10 +390,16 @@ export class MuseLanguageModel implements LanguageModelV3 {
     let seedFull = false;
     let seedReason = "first";
     let rendered: TranscriptRender = EMPTY_RENDER;
-    // Identity of the bytes this step puts on the wire. Set where the body is
-    // built, so the ledger records the hash of what was sent rather than the
-    // hash of the prompt object it came from.
-    let wireSeedHash: string | null = null;
+    // Identity of the transcript this step delivers. It is the body a fresh
+    // seed of this prompt would send, even on a step that sends only a delta:
+    // the prefix Muse holds is the whole conversation, so a delta's wire body
+    // is not the thing that can bust a cache or repeat a seed. This is a
+    // *render* identity, not a provider cache-hit predictor.
+    let seedIdentityHash: string | null = null;
+    // Length of the exact string `seedIdentityHash` hashed. `renderedChars`
+    // counts the body actually sent, which for a delta is the new turn; this
+    // counts the full-seed render, so the two cannot silently be conflated.
+    let seedBodyChars: number | undefined;
     // Send-to-ack for a fresh turn, left unset by a steer. This is the wait the
     // ack deadline competes with, so it includes a replayed admission.
     let admitMs: number | undefined;
@@ -412,12 +439,9 @@ export class MuseLanguageModel implements LanguageModelV3 {
               ],
             },
           });
-          wireSeedHash = seedIdentity({
-            rendered: turn.text,
-            model: this.modelId,
-            settings: seedSettings,
-            images: turn.images,
-          });
+          const probe = probeSeedIdentity();
+          seedIdentityHash = probe.identity;
+          seedBodyChars = probe.chars;
         } catch {
           // The turn ended before the steer landed; fall through to a new one.
           live.setActiveTurn(false);
@@ -442,6 +466,22 @@ export class MuseLanguageModel implements LanguageModelV3 {
         });
         seedFull = decision.mode === "full";
         seedReason = decision.reason;
+        rendered = seedFull
+          ? this.render(options.prompt, { previous: live.renderMemory })
+          : EMPTY_RENDER;
+        // Hash equality decides `same` here, where the body exists. If this
+        // step would replay a transcript the native session already holds byte
+        // for byte, the seed would duplicate it in Muse's history; send only
+        // the new turn instead. `live.seedHash` is re-read rather than reused:
+        // a rebuild above made it null, and a fresh native session holds
+        // nothing even when the body is identical. The chain still localizes
+        // every other case.
+        const fullSeedHash = seedFull ? seedIdentityFor(rendered.text) : null;
+        if (seedFull && live.seedHash !== null && fullSeedHash === live.seedHash) {
+          seedFull = false;
+          seedReason = "same";
+          rendered = EMPTY_RENDER;
+        }
         if (seedFull) {
           // The compaction is explained by this seed; do not reseed the next
           // user turn for the same event.
@@ -452,25 +492,25 @@ export class MuseLanguageModel implements LanguageModelV3 {
             direction: "full",
           });
         }
-        rendered = seedFull
-          ? this.render(options.prompt, { previous: live.renderMemory })
-          : EMPTY_RENDER;
         if (seedFull && rendered.plan !== undefined) live.renderMemory = rendered.plan;
         const body = seedFull ? rendered.text : turn.text;
         const attachments = seedFull ? allImages(options.prompt) : turn.images;
         if (seedFull) {
           imageCount = attachments.length;
           imageBytes = attachments.reduce((sum, image) => sum + base64ByteLength(image.data), 0);
+          seedIdentityHash = fullSeedHash;
+          seedBodyChars = rendered.text.length;
+        } else {
+          const probe = probeSeedIdentity();
+          seedIdentityHash = probe.identity;
+          seedBodyChars = probe.chars;
         }
+        // The preamble is hashed in `seedSettings`, so the identity covers it
+        // once. Hashing the prepended string as well would make one field
+        // describe a different string than `renderedChars` (L4).
         const text = live.prependPreamble(preamble) && preamble.length > 0
           ? `${preamble}\n\n${body}`
           : body;
-        wireSeedHash = seedIdentity({
-          rendered: text,
-          model: this.modelId,
-          settings: seedSettings,
-          images: attachments,
-        });
         const turnId = `muse_turn_${Date.now()}_${Math.random().toString(36).slice(2)}`;
         const startAt = Date.now();
         try {
@@ -505,6 +545,33 @@ export class MuseLanguageModel implements LanguageModelV3 {
     live.promptLength = options.prompt.length;
     await this.registry.rememberTranscript(sessionID, fingerprints);
     const budget = legacyBudgetPlan();
+    // Which layers form the request prefix. Recorded beside the byte hash so a
+    // cache bust can be attributed to a layer instead of a Merkle chain.
+    const systemHash = systemText.length > 0 ? sha256(systemText) : null;
+    const preambleHash = preamble.length > 0 ? sha256(preamble) : null;
+    const prefixKey = {
+      modelRequested: this.modelId,
+      // Not observable on this wire today. `session/tokenUsage.modelId`
+      // (`msp.d.ts:3007`) carries the served model; T8 pipes it here. A
+      // requested id standing in for a served one is a false claim, so record
+      // the gap instead of guessing.
+      modelServed: null,
+      toolsHash: seedSettings.tools,
+      systemHash,
+      preambleHash,
+    };
+    // Whether this step delivered a turn. Only a delivered turn has a seed
+    // identity; `basis` says whether a previous identity existed to compare.
+    const sentBody = seedIdentityHash !== null;
+    const seedChanged = sentBody && previousSeedHash !== null
+      ? previousSeedHash !== seedIdentityHash
+      : undefined;
+    const seedBasis: "hash" | "reconciled" | undefined = sentBody
+      ? previousSeedHash !== null
+        ? "hash"
+        : "reconciled"
+      : undefined;
+    if (seedIdentityHash !== null) live.seedHash = seedIdentityHash;
     const stepStats = {
       renderedChars: (seedFull ? rendered.text : turn?.text ?? "").length,
       promptMessages: options.prompt.length,
@@ -517,9 +584,19 @@ export class MuseLanguageModel implements LanguageModelV3 {
       imageCount,
       imageBytes,
       budgetBasis: budget.basis,
-      systemHash: systemText.length > 0 ? sha256(systemText) : null,
-      preambleHash: preamble.length > 0 ? sha256(preamble) : null,
-      seedHash: wireSeedHash,
+      systemHash,
+      preambleHash,
+      seedHash: seedIdentityHash,
+      ...(seedBodyChars === undefined ? {} : { seedBodyChars }),
+      renderedCharsIncludesSchemas: false,
+      endpointShape: "msp" as const,
+      hostedTool: (options.tools ?? []).some((tool) => tool.type !== "function"),
+      ...(seedChanged === undefined ? {} : { seedChanged }),
+      ...(seedBasis === undefined ? {} : { seedBasis }),
+      ...(seedFull && verdict === "diverged"
+        ? { divergedAt: firstDivergence(previous, fingerprints) }
+        : {}),
+      prefixKey,
       hostFingerprint: this.registry.hostFingerprint,
       ...(admitMs === undefined ? {} : { admitMs }),
     };

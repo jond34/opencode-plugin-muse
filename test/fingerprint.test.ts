@@ -4,6 +4,7 @@ import {
   fingerprintCompactionOutput,
   fingerprintTranscript,
   findCompactionFingerprint,
+  firstDivergence,
   promptContainsCompactionFingerprint,
   reconcileTranscript,
   seedIdentity,
@@ -222,5 +223,25 @@ describe("reconciliation covers swapped tool bodies", () => {
     expect(
       reconcileTranscript(fingerprintTranscript(before), fingerprintTranscript(after), [], after),
     ).toBe("diverged");
+  });
+});
+
+describe("firstDivergence localizes a rewrite", () => {
+  test("names the first changed position, not the last", () => {
+    expect(firstDivergence(["a", "b", "c"], ["a", "X", "Y"])).toBe(1);
+  });
+
+  test("a prefix has no divergence", () => {
+    expect(firstDivergence(["a", "b"], ["a", "b", "c"])).toBe(-1);
+    expect(firstDivergence([], ["a"])).toBe(-1);
+  });
+
+  test("a rewind diverges where the shorter chain ends", () => {
+    expect(firstDivergence(["a", "b", "c"], ["a"])).toBe(1);
+    expect(firstDivergence(["a"], [])).toBe(0);
+  });
+
+  test("identical chains have none", () => {
+    expect(firstDivergence(["a"], ["a"])).toBe(-1);
   });
 });

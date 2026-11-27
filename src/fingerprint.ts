@@ -221,6 +221,27 @@ export function findCompactionFingerprint(
 }
 
 /**
+ * The index of the first position where the visible transcript changed.
+ *
+ * `reconcileTranscript` answers *whether* to reseed; this answers *where* the
+ * bytes stopped matching, which is what makes a reseed explainable after the
+ * fact. A prefix (the current chain starts with the previous one) has no
+ * divergence and returns `-1`, as does an empty previous chain.
+ */
+export function firstDivergence(
+  previous: readonly string[],
+  current: readonly string[],
+): number {
+  const shared = Math.min(previous.length, current.length);
+  for (let index = 0; index < shared; index += 1) {
+    if (previous[index] !== current[index]) return index;
+  }
+  // Every shared position matched. Growth is a prefix, not a divergence; a
+  // shorter chain is a rewind, and the loss starts where it ends.
+  return previous.length > current.length ? current.length : -1;
+}
+
+/**
  * Classify the current transcript against the native session's history.
  *
  * `"same"` means the native session has seen a prefix of this prompt; the new

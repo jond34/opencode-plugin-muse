@@ -105,11 +105,39 @@ export interface StepStats {
   /** sha256 of the agent/instruction preamble; never the text itself. */
   readonly preambleHash?: string | null;
   /**
-   * The reseed identity: one hash over the exact body sent, length-framed,
-   * with the prefix-affecting settings and image hashes folded in. Null when
-   * the step sent no body.
+   * The render identity of the transcript this step delivered: one hash over
+   * the body a fresh seed of the prompt would send, length-framed, with the
+   * prefix-affecting settings and image hashes folded in. Recorded on delta
+   * steps too: churn is a property of the conversation, not of the fragment.
+   * Null when the step delivered no turn.
    */
   readonly seedHash?: string | null;
+  /** Characters in the string `seedHash` hashed: the full-seed render. */
+  readonly seedBodyChars?: number;
+  /** Whether `renderedChars` counts the tool schemas (false today). */
+  readonly renderedCharsIncludesSchemas?: boolean;
+  /** The wire shape this step used. */
+  readonly endpointShape?: "messages" | "chat" | "responses" | "msp" | "unknown";
+  /** True when an offered tool was provider-hosted. */
+  readonly hostedTool?: boolean;
+  /** This step's seed identity differs from the session's previous one. */
+  readonly seedChanged?: boolean;
+  /** Which rule produced the reconciliation verdict. */
+  readonly seedBasis?: "hash" | "reconciled";
+  /** First fingerprint that differed when this step reseeded. */
+  readonly divergedAt?: number;
+  /**
+   * The layered request-prefix key, for churn attribution. `modelServed` is
+   * null until T8 pipes `session/tokenUsage.modelId`; it is never the requested
+   * id in disguise.
+   */
+  readonly prefixKey?: {
+    readonly modelRequested: string;
+    readonly modelServed: string | null;
+    readonly toolsHash: string;
+    readonly systemHash: string | null;
+    readonly preambleHash: string | null;
+  };
   readonly hostFingerprint: string | null;
   /**
    * Wall ms from the `turn/start` send to its ack, as this step waited; a
@@ -179,6 +207,7 @@ export class LiveSession {
   private transcript: string[] = [];
   private compactions: string[] = [];
   private renderMemoryValue: RenderMemory | undefined;
+  private seedHashValue: string | null = null;
   private counter = 0;
   private parkTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
@@ -233,6 +262,9 @@ export class LiveSession {
   markNativeEmpty(): void {
     this.nativeHasHistoryValue = false;
     this.renderMemoryValue = undefined;
+    // The old native session is gone, so "the bytes I last sent" no longer
+    // describe anything it holds. The next seed has no comparable predecessor.
+    this.seedHashValue = null;
   }
 
   /**
@@ -322,6 +354,20 @@ export class LiveSession {
 
   set renderMemory(value: RenderMemory | undefined) {
     this.renderMemoryValue = value;
+  }
+
+  /**
+   * The render identity of the last transcript this session delivered, or null
+   * when it delivered none (or was rebuilt). Comparing it with the next one
+   * answers "did the seed material change", which is the only question a hash
+   * can answer; it is not a provider cache-hit predictor.
+   */
+  get seedHash(): string | null {
+    return this.seedHashValue;
+  }
+
+  set seedHash(value: string | null) {
+    this.seedHashValue = value;
   }
 
   /** Compaction summaries this session produced, for rewrite detection. */
@@ -756,6 +802,20 @@ export class LiveSession {
       ...(this.stepStats.systemHash === undefined ? {} : { systemHash: this.stepStats.systemHash }),
       ...(this.stepStats.preambleHash === undefined ? {} : { preambleHash: this.stepStats.preambleHash }),
       ...(this.stepStats.seedHash === undefined ? {} : { seedHash: this.stepStats.seedHash }),
+      ...(this.stepStats.seedBodyChars === undefined
+        ? {}
+        : { seedBodyChars: this.stepStats.seedBodyChars }),
+      ...(this.stepStats.renderedCharsIncludesSchemas === undefined
+        ? {}
+        : { renderedCharsIncludesSchemas: this.stepStats.renderedCharsIncludesSchemas }),
+      ...(this.stepStats.endpointShape === undefined
+        ? {}
+        : { endpointShape: this.stepStats.endpointShape }),
+      ...(this.stepStats.hostedTool === undefined ? {} : { hostedTool: this.stepStats.hostedTool }),
+      ...(this.stepStats.seedChanged === undefined ? {} : { seedChanged: this.stepStats.seedChanged }),
+      ...(this.stepStats.seedBasis === undefined ? {} : { seedBasis: this.stepStats.seedBasis }),
+      ...(this.stepStats.divergedAt === undefined ? {} : { divergedAt: this.stepStats.divergedAt }),
+      ...(this.stepStats.prefixKey === undefined ? {} : { prefixKey: this.stepStats.prefixKey }),
       hostFingerprint: this.stepStats.hostFingerprint,
       // Read-and-reset here, not at `beginStep`: a parked step writes no row, so
       // its fills belong to the next row that is. A row can therefore cover
