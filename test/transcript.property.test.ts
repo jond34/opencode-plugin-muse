@@ -70,6 +70,40 @@ describe("renderTranscript invariants", () => {
     );
   });
 
+  test("output is valid UTF-8 at every clip boundary", () => {
+    const bodyArb = fc
+      .array(fc.constantFrom("a", "b", " ", "👩", "\u200d", "👧", "🇺", "🇸"), { maxLength: 400 })
+      .map((parts) => parts.join(""));
+    fc.assert(
+      fc.property(bodyArb, fc.integer({ min: 0, max: 50 }), (body, limit) => {
+        const prompt = [
+          { role: "user", content: [{ type: "text", text: "go" }] },
+          {
+            role: "assistant",
+            content: [{ type: "tool-call", toolCallId: "t1", toolName: "lookup", input: { q: "t1" } }],
+          },
+          {
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                toolCallId: "t1",
+                toolName: "lookup",
+                output: { type: "text", value: body },
+              },
+            ],
+          },
+        ] as unknown as LanguageModelV3Prompt;
+        const rendered = renderTranscriptDetailed(prompt, {
+          maxToolResultChars: limit,
+          maxTotalChars: 2_000,
+        });
+        expect(Buffer.from(rendered.text, "utf8").toString("utf8")).toBe(rendered.text);
+      }),
+      { numRuns: 300 },
+    );
+  });
+
   test("the system message is always present, whole, at any cap", () => {
     fc.assert(
       fc.property(promptArb, fc.string({ minLength: 1, maxLength: 200 }), fc.integer({ min: 0, max: 1_000 }), (prompt, system, cap) => {

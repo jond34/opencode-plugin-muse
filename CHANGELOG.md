@@ -24,9 +24,12 @@
   duplicate is still rendered once.
 - The harness note is dropped before any conversation content and is no longer
   counted in `charsOmitted`, because losing framing loses no content.
-
-### Fixed
-
+- A tool body can no longer close its own envelope. `</tool_result>`, `<tool_call`
+  and their whitespace variants are escaped to `&lt;…`, case-insensitively, so
+  tool output cannot end a block early and fabricate a turn. Ordinary `<` in
+  code and markup is left alone.
+- Clipping steps back off a split surrogate pair, so a truncated transcript is
+  always valid UTF-8 and cannot be rejected by a provider's encoder.
 - Tool-result images are no longer lost on a reseed. They are collected with
   user attachments and named in the tool-result body, so the model can tell
   which call produced the image.

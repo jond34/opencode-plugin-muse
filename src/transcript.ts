@@ -41,9 +41,38 @@ function escapeAttribute(value: string): string {
     .replaceAll(">", "&gt;");
 }
 
+/**
+ * Clip without splitting a surrogate pair. A lone high surrogate becomes
+ * U+FFFD on UTF-8 encode, and a provider that validates UTF-8 rejects the whole
+ * turn. Grapheme clusters (ZWJ emoji, flags) may still split; only encoding
+ * validity is guaranteed here.
+ */
 function clip(text: string, limit: number): { readonly text: string; readonly omitted: number } {
   if (text.length <= limit) return { text, omitted: 0 };
-  return { text: text.slice(0, limit), omitted: text.length - limit };
+  let end = limit;
+  // Step back while the code unit at the boundary is a low surrogate whose
+  // partner would be cut off.
+  while (end > 0 && end < text.length) {
+    const code = text.charCodeAt(end);
+    const isLow = code >= 0xdc00 && code <= 0xdfff;
+    if (!isLow) break;
+    const previous = text.charCodeAt(end - 1);
+    if (previous < 0xd800 || previous > 0xdbff) break;
+    end -= 1;
+  }
+  return { text: text.slice(0, end), omitted: text.length - end };
+}
+
+/**
+ * Neutralize the only sequences that can close the envelope from inside a body.
+ * Tool output is untrusted: a result containing `</tool_result>` could end its
+ * own block and fabricate a role turn after it. Only the exact tag delimiters
+ * are escaped, so ordinary `<` in code and markup is preserved.
+ */
+function neutralizeEnvelope(text: string): string {
+  return text.replace(/<(\/?)\s*(tool_call|tool_result)\b/gi, (_match, close: string, tag: string) => {
+    return `&lt;${close}${tag.toLowerCase()}`;
+  });
 }
 
 /**
@@ -277,10 +306,10 @@ function renderReplay(prompt: LanguageModelV3Prompt, options: RenderOptions): Tr
       // the block does not look like a successful empty result.
       body = "(no content was returned)";
     } else if (clipped.omitted > 0) {
-      body = `${marker(clipped.omitted, "block")}\n${clipped.text}`;
+      body = `${marker(clipped.omitted, "block")}\n${neutralizeEnvelope(clipped.text)}`;
       noteLoss(clipped.omitted, "block");
     } else {
-      body = clipped.text;
+      body = neutralizeEnvelope(clipped.text);
     }
     pushBlock(
       `<tool_result id="${escapeAttribute(id)}" name="${escapeAttribute(name)}" status="${status}">\n${body}\n</tool_result>`,
@@ -331,9 +360,9 @@ function renderReplay(prompt: LanguageModelV3Prompt, options: RenderOptions): Tr
           }
         }
         const clipped = clip(inputText, maxToolResult);
-        let body = clipped.text;
+        let body = neutralizeEnvelope(clipped.text);
         if (clipped.omitted > 0) {
-          body = `${marker(clipped.omitted, "block")}\n${clipped.text}`;
+          body = `${marker(clipped.omitted, "block")}\n${neutralizeEnvelope(clipped.text)}`;
           noteLoss(clipped.omitted, "block");
         }
         pushBlock(
