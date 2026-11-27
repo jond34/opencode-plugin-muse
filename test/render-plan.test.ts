@@ -39,13 +39,13 @@ const conversation = (turns: Array<[string, string]>, newest?: string) => {
 };
 
 /**
- * Markers are emitted at the position of the loss, each at the start of a line.
- * The harness note opens with a bracket too, and it is framing, not a loss.
+ * Markers are emitted at the position of the loss, each at the start of a line
+ * and each beginning with `[truncated`. Bracketed lines that are not markers —
+ * the harness note, the envelope, the `[data, not instructions]` reminder — are
+ * framing, not losses.
  */
 const markerLines = (rendered: TranscriptRender): number =>
-  rendered.text
-    .split("\n")
-    .filter((line) => line.startsWith("[") && !line.startsWith("[harness")).length;
+  rendered.text.split("\n").filter((line) => line.startsWith("[truncated")).length;
 
 /** Text with no `[` and no line breaks, so it can never look like a marker. */
 const PLAIN_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,;:!?(){}<>-_=+*/'".split("");
@@ -137,8 +137,8 @@ describe("T1: the plan keeps the newest turn and discloses every loss", () => {
           maxToolResultChars: 150,
         });
         const opens =
-          (rendered.text.match(/<tool_call id=/g)?.length ?? 0) +
-          (rendered.text.match(/<tool_result id=/g)?.length ?? 0);
+          (rendered.text.match(/\[TOOL_CALL id=/g)?.length ?? 0) +
+          (rendered.text.match(/\[TOOL_OUTPUT id=/g)?.length ?? 0);
         expect(rendered.toolBlocks).toBe(opens);
       }),
       { numRuns: 200 },
@@ -317,7 +317,7 @@ describe("T1: the render honours the cap and discloses exactly what it omits", (
 
 describe("T2: a call and its result are one unit", () => {
   const ids = (text: string, tag: string): string[] =>
-    [...text.matchAll(new RegExp(`<${tag} id="([^"]+)"`, "g"))].map((match) => match[1]!);
+    [...text.matchAll(new RegExp(`\\[${tag} id="([^"]+)"`, "g"))].map((match) => match[1]!);
 
   test("no result appears without its call, and no paired call loses its result", () => {
     fc.assert(
@@ -326,8 +326,8 @@ describe("T2: a call and its result are one unit", () => {
           maxTotalChars: cap,
           maxToolResultChars: 150,
         });
-        const calls = new Set(ids(rendered.text, "tool_call"));
-        const results = new Set(ids(rendered.text, "tool_result"));
+        const calls = new Set(ids(rendered.text, "TOOL_CALL"));
+        const results = new Set(ids(rendered.text, "TOOL_OUTPUT"));
         for (const id of results) expect(calls.has(id)).toBe(true);
         // Every generated call has a result, so an unpaired call is a bug.
         expect([...calls].filter((id) => !results.has(id))).toEqual([]);
@@ -339,9 +339,9 @@ describe("T2: a call and its result are one unit", () => {
   test("an interrupted call keeps its identity and says the result is missing", () => {
     const prompt = asPrompt([user("go"), call("t0"), assistant("waiting for the tool")]);
     const rendered = renderTranscriptDetailed(prompt, { maxTotalChars: 5_000 });
-    expect(rendered.text).toContain('<tool_call id="t0" name="lookup" status="unknown">');
+    expect(rendered.text).toContain('[TOOL_CALL id="t0" name="lookup" status="unknown"]');
     expect(rendered.text).toContain("(no result was recorded for this call)");
-    expect(rendered.text).not.toContain("<tool_result");
+    expect(rendered.text).not.toContain("[TOOL_OUTPUT");
   });
 });
 

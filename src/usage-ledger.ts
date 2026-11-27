@@ -50,6 +50,8 @@ export interface UsageEntry {
   readonly charsOmitted?: number;
   /** Whole transcript blocks the cap dropped. */
   readonly blocksDropped?: number;
+  /** Role headers rewritten inside tool bodies; a defense counter, not a loss. */
+  readonly headerRewrites?: number;
   /** Images attached to the turn, across both channels. */
   readonly imageCount?: number;
   /** Raw (decoded) bytes of those images. */

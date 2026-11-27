@@ -1820,8 +1820,8 @@ describe("transcript reconciliation", () => {
 
     const start = hosts[0]?.commands.find((entry) => entry.method === "turn/start");
     const seeded = JSON.stringify(start?.params.input ?? []);
-    expect(seeded).toContain('<tool_call id=\\"t1\\"');
-    expect(seeded).toContain('<tool_result id=\\"t1\\"');
+    expect(seeded).toContain('[TOOL_CALL id=\\"t1\\"');
+    expect(seeded).toContain('[TOOL_OUTPUT id=\\"t1\\"');
     expect(seeded).toContain("record 42");
     expect(seeded).toContain("[harness note]");
 

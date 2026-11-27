@@ -64,6 +64,7 @@ const EMPTY_RENDER: TranscriptRender = {
   seamMoved: false,
   charsOmitted: 0,
   blocksDropped: 0,
+  headerRewrites: 0,
   truncationKind: "none",
 };
 
@@ -581,6 +582,10 @@ export class MuseLanguageModel implements LanguageModelV3 {
       markers: rendered.markers,
       charsOmitted: rendered.charsOmitted,
       blocksDropped: rendered.blocksDropped,
+      // A delta sends one turn, not a transcript, so no tool body was rewritten.
+      // `rendered` is already the empty render on that path; state it anyway so
+      // a future refactor cannot leak a full-seed count onto a delta step.
+      headerRewrites: seedFull ? rendered.headerRewrites : 0,
       imageCount,
       imageBytes,
       budgetBasis: budget.basis,

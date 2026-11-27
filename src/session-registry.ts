@@ -97,6 +97,8 @@ export interface StepStats {
   readonly markers?: number;
   readonly charsOmitted?: number;
   readonly blocksDropped?: number;
+  /** Role headers rewritten inside tool bodies (T6b). */
+  readonly headerRewrites?: number;
   readonly imageCount?: number;
   readonly imageBytes?: number;
   readonly budgetBasis?: "legacy" | "plan";
@@ -796,6 +798,9 @@ export class LiveSession {
       ...(this.stepStats.markers === undefined ? {} : { markers: this.stepStats.markers }),
       ...(this.stepStats.charsOmitted === undefined ? {} : { charsOmitted: this.stepStats.charsOmitted }),
       ...(this.stepStats.blocksDropped === undefined ? {} : { blocksDropped: this.stepStats.blocksDropped }),
+      ...(this.stepStats.headerRewrites === undefined
+        ? {}
+        : { headerRewrites: this.stepStats.headerRewrites }),
       ...(this.stepStats.imageCount === undefined ? {} : { imageCount: this.stepStats.imageCount }),
       ...(this.stepStats.imageBytes === undefined ? {} : { imageBytes: this.stepStats.imageBytes }),
       ...(this.stepStats.budgetBasis === undefined ? {} : { budgetBasis: this.stepStats.budgetBasis }),

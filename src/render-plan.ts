@@ -24,6 +24,8 @@ export interface UnitRender {
   readonly text: string;
   /** Characters of the unit's body this render dropped, before markup. */
   readonly omitted: number;
+  /** Role headers rewritten inside the rendered body; absent means zero. */
+  readonly rewrites?: number;
 }
 
 /**
@@ -79,6 +81,7 @@ export interface PlanResult {
   readonly charsOmitted: number;
   readonly blocksDropped: number;
   readonly toolBlocks: number;
+  readonly headerRewrites: number;
   readonly budgetUnachievable: boolean;
   readonly memory: RenderMemory;
 }
@@ -222,6 +225,7 @@ interface Selection {
   charsOmitted: number;
   blocksDropped: number;
   toolBlocks: number;
+  headerRewrites: number;
   budgetUnachievable: boolean;
 }
 
@@ -354,6 +358,9 @@ function appendUnits(
       selection.blockMarkers += 1;
       selection.charsOmitted += rendered.omitted;
     }
+    // A stubbed unit carries no body, so its source rewrites are not in the
+    // text and are not counted. Only the render that was actually emitted counts.
+    if (stub === undefined || rendered !== stub) selection.headerRewrites += rendered.rewrites ?? 0;
     if (unit.tool) selection.toolBlocks += 1;
   }
   closeSpan();
@@ -375,6 +382,7 @@ function buildLevel(
     charsOmitted: 0,
     blocksDropped: 0,
     toolBlocks: 0,
+    headerRewrites: 0,
     budgetUnachievable: false,
   };
   if (noteText.length > 0) selection.parts.push(noteText);
@@ -562,6 +570,8 @@ function levelFourSelection(
       charsOmitted: state.omitted,
       blocksDropped: dropped.blocks,
       toolBlocks: 0,
+      // Level 4 keeps only text units, so it can never emit a rewritten body.
+      headerRewrites: 0,
       budgetUnachievable: state.omitted > 0 && state.notice.length === 0,
     };
   };
@@ -621,6 +631,7 @@ export function planRender(input: PlanInput): PlanResult {
       charsOmitted: 0,
       blocksDropped: 0,
       toolBlocks: 0,
+      headerRewrites: 0,
       budgetUnachievable: false,
       memory: { level: 0, anchor: 0, anchorSignature: "" },
     };
@@ -704,6 +715,7 @@ export function planRender(input: PlanInput): PlanResult {
     charsOmitted: selection.charsOmitted,
     blocksDropped: selection.blocksDropped,
     toolBlocks: selection.toolBlocks,
+    headerRewrites: selection.headerRewrites,
     budgetUnachievable: selection.budgetUnachievable,
     memory: {
       level: selection.level,
