@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import fc from "fast-check";
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
 import { renderTranscriptDetailed, type TranscriptRender } from "../src/transcript.js";
@@ -8,9 +8,8 @@ import { renderTranscriptDetailed, type TranscriptRender } from "../src/transcri
  *
  * These cases pin the properties the plan promises, not the implementation:
  * the newest turn is last, the first user message survives when it can, the
- * markers are in the text they describe, the seam stays put until it must move,
- * and the legacy prefix fill still obeys the same cap and disclosure contract
- * while it is still selectable.
+ * markers are in the text they describe, and the seam stays put until a move is
+ * worth the cache write.
  */
 
 const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
@@ -53,21 +52,6 @@ const plainText = (maxLength: number, minLength = 0) =>
   fc
     .array(fc.constantFrom(...PLAIN_ALPHABET), { minLength, maxLength })
     .map((chars) => chars.join(""));
-
-const priorFlag = process.env.MUSE_CONTEXT_INTEGRITY;
-const useIntegrity = (enabled: boolean): void => {
-  if (enabled) delete process.env.MUSE_CONTEXT_INTEGRITY;
-  else process.env.MUSE_CONTEXT_INTEGRITY = "0";
-};
-
-beforeEach(() => {
-  useIntegrity(true);
-});
-
-afterEach(() => {
-  if (priorFlag === undefined) delete process.env.MUSE_CONTEXT_INTEGRITY;
-  else process.env.MUSE_CONTEXT_INTEGRITY = priorFlag;
-});
 
 const randomPrompt = fc
   .tuple(
@@ -247,48 +231,20 @@ describe("T1: the plan keeps the newest turn and discloses every loss", () => {
   });
 });
 
-describe("T1: the legacy prefix fill obeys the same contract while selectable", () => {
-  test("both paths honour the cap and disclose exactly what they omit", () => {
+describe("T1: the render honours the cap and discloses exactly what it omits", () => {
+  test("no prompt under any cap exceeds the cap or hides a loss", () => {
     fc.assert(
       fc.property(randomPrompt, fc.integer({ min: 0, max: 2_000 }), (prompt, cap) => {
-        for (const integrity of [true, false]) {
-          useIntegrity(integrity);
-          const rendered = renderTranscriptDetailed(prompt, {
-            maxTotalChars: cap,
-            maxToolResultChars: 150,
-          });
-          expect(rendered.text.length).toBeLessThanOrEqual(cap);
-          expect(rendered.truncated).toBe(rendered.markers > 0);
-          expect(markerLines(rendered)).toBe(rendered.markers);
-        }
+        const rendered = renderTranscriptDetailed(prompt, {
+          maxTotalChars: cap,
+          maxToolResultChars: 150,
+        });
+        expect(rendered.text.length).toBeLessThanOrEqual(cap);
+        expect(rendered.truncated).toBe(rendered.markers > 0);
+        expect(markerLines(rendered)).toBe(rendered.markers);
+        expect(rendered.blockMarkers + rendered.gapMarkers).toBe(rendered.markers);
       }),
       { numRuns: 100 },
     );
-  });
-
-  test("the two paths disagree on which evidence survives, which is the point", () => {
-    const prompt = asPrompt([
-      user("start"),
-      user("second question"),
-      call("a"),
-      result("a", "a".repeat(1_200)),
-      user("third question"),
-      call("b"),
-      result("b", "b".repeat(1_200)),
-      user("final question"),
-    ]);
-    useIntegrity(true);
-    const plan = renderTranscriptDetailed(prompt, { maxTotalChars: 2_000 });
-    useIntegrity(false);
-    const legacy = renderTranscriptDetailed(prompt, { maxTotalChars: 2_000 });
-
-    // Suffix retention keeps the newest evidence; prefix fill keeps the oldest.
-    // Both must be honest about it.
-    expect(plan.text).toContain("b".repeat(20));
-    expect(plan.text).not.toContain("a".repeat(20));
-    expect(legacy.text).toContain("a".repeat(20));
-    expect(legacy.text).not.toContain("b".repeat(20));
-    expect(plan.truncated).toBe(true);
-    expect(legacy.truncated).toBe(true);
   });
 });
