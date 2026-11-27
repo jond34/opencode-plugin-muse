@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import fc from "fast-check";
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
 import { renderTranscriptDetailed, type TranscriptRender } from "../src/transcript.js";
+import { clip, clipAtCodeUnits } from "../src/render-plan.js";
 
 /**
  * T1: suffix retention as a ladder.
@@ -276,5 +277,101 @@ describe("T2: a call and its result are one unit", () => {
     expect(rendered.text).toContain('<tool_call id="t0" name="lookup" status="unknown">');
     expect(rendered.text).toContain("(no result was recorded for this call)");
     expect(rendered.text).not.toContain("<tool_result");
+  });
+});
+
+/**
+ * T4: clip at grapheme boundaries.
+ *
+ * Splitting a surrogate pair manufactures a lone surrogate, which
+ * `JSON.stringify` escapes into invalid JSON and providers reject (Anthropic
+ * claude-code #44230). Splitting a ZWJ emoji, a flag, or a skin-tone sequence
+ * stays valid but renders wrong and tokenizes differently. The clip cuts at
+ * cluster boundaries and never exceeds the limit; ASCII is unchanged.
+ */
+describe("T4: clip cuts at grapheme boundaries", () => {
+  const segment = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+  const boundaries = (s: string): Set<number> => {
+    const out = new Set<number>([0]);
+    let at = 0;
+    for (const { segment: cluster } of segment.segment(s)) {
+      at += cluster.length;
+      out.add(at);
+    }
+    return out;
+  };
+
+  const ALPHABET = [
+    "a",
+    "Z",
+    "0",
+    " ",
+    "\n",
+    "é", // precomposed
+    "e\u0301", // combining acute
+    "😀", // astral, single code point
+    "👨‍👩‍👧‍👦", // ZWJ family
+    "👍🏽", // skin-tone modifier
+    "🇺🇸", // regional-indicator pair
+    "क्ष", // Devanagari conjunct
+    "\r\n",
+  ];
+
+  const clusterArb = fc.constantFrom(...ALPHABET);
+  const stringArb = fc.array(clusterArb, { maxLength: 60 }).map((parts) => parts.join(""));
+  const limitArb = fc.integer({ min: 0, max: 80 });
+
+  test("never exceeds the limit and never splits a cluster", () => {
+    fc.assert(
+      fc.property(stringArb, limitArb, (input, limit) => {
+        const clipped = clip(input, limit);
+        expect(clipped.text.length).toBeLessThanOrEqual(limit);
+        expect(clipped.text).toBe(input.slice(0, clipped.text.length));
+        expect(clipped.omitted).toBe(input.length - clipped.text.length);
+        // The cut lands on a cluster boundary of the input.
+        expect(boundaries(input).has(clipped.text.length)).toBe(true);
+        // No lone surrogate survives the cut.
+        expect(clipped.text).toBe(clipped.text.toWellFormed());
+      }),
+      { numRuns: 300 },
+    );
+  });
+
+  test("keeps whole ZWJ, flag, and skin-tone clusters", () => {
+    const input = "👨‍👩‍👧‍👦🇺🇸👍🏽";
+    // The first two code units of the family are a lone high surrogate pair
+    // prefix; the old clip would return them and split the cluster.
+    expect(clip(input, 3).text).toBe("");
+    expect(clip(input, 11).text).toBe("👨‍👩‍👧‍👦");
+    expect(clip(input, 15).text).toBe("👨‍👩‍👧‍👦🇺🇸");
+    expect(clip(input, 100).text).toBe(input);
+  });
+
+  test("the fallback never splits a surrogate pair", () => {
+    const input = "😀😀😀";
+    for (let limit = 0; limit <= input.length + 1; limit += 1) {
+      const end = clipAtCodeUnits(input, limit);
+      const head = input.slice(0, end);
+      expect(head).toBe(head.toWellFormed());
+      expect(end % 2).toBe(0);
+    }
+    // ASCII has no pairs, so the fallback is a plain slice.
+    expect(clipAtCodeUnits("ascii text", 5)).toBe(5);
+  });
+
+  test("is byte-identical to the code-unit backoff on ASCII", () => {
+    fc.assert(
+      fc.property(
+        fc.string({ minLength: 0, maxLength: 200, unit: "grapheme-ascii" }),
+        limitArb,
+        (input, limit) => {
+          const clipped = clip(input, limit);
+          const expected = input.slice(0, Math.min(limit, input.length));
+          expect(clipped.text).toBe(expected);
+          expect(clipped.omitted).toBe(input.length - expected.length);
+        },
+      ),
+      { numRuns: 200 },
+    );
   });
 });

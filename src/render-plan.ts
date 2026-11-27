@@ -84,13 +84,30 @@ export interface PlanResult {
 }
 
 /**
- * Clip without splitting a surrogate pair. A lone high surrogate becomes
- * U+FFFD on UTF-8 encode, and a provider that validates UTF-8 rejects the whole
- * turn. Grapheme clusters (ZWJ emoji, flags) may still split; only encoding
- * validity is guaranteed here.
+ * One segmenter for the process. Constructing one costs ~49 µs on Node —
+ * twice the 120k-unit clip — and grapheme rules are locale-independent, so
+ * there is no reason to make a second. `null` means the runtime cannot
+ * provide one and the code-unit backoff takes over.
  */
-export function clip(text: string, limit: number): UnitRender {
-  if (text.length <= limit) return { text, omitted: 0 };
+const graphemeSegmenter: Intl.Segmenter | null = (() => {
+  try {
+    return typeof Intl.Segmenter === "function"
+      ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+      : null;
+  } catch {
+    return null;
+  }
+})();
+
+/**
+ * The fallback: back off to a boundary that does not split a surrogate pair.
+ * It leaves ZWJ emoji, flags, and combining sequences splittable, so it is
+ * only for runtimes without `Intl.Segmenter` (small-ICU builds can even
+ * segfault on the segmenter, which no guard can catch).
+ */
+export function clipAtCodeUnits(text: string, limit: number): number {
+  if (limit >= text.length) return text.length;
+  if (limit <= 0) return 0;
   let end = limit;
   // Step back while the code unit at the boundary is a low surrogate whose
   // partner would be cut off.
@@ -102,6 +119,43 @@ export function clip(text: string, limit: number): UnitRender {
     if (previous < 0xd800 || previous > 0xdbff) break;
     end -= 1;
   }
+  return end;
+}
+
+/**
+ * Split the slice inside a surrogate pair. The resulting lone surrogate is
+ * escaped by `JSON.stringify` into invalid JSON, which Anthropic and OpenAI
+ * reject (claude-code #44230, opencode #17758), so every cut is moved to the
+ * next boundary the input actually has. Grapheme boundaries are finer than
+ * code points, and a pair is always one cluster.
+ */
+function clipEnd(text: string, limit: number): number {
+  if (graphemeSegmenter === null) return clipAtCodeUnits(text, limit);
+  try {
+    let end = 0;
+    // `segment` is lazy, so this stops at the first cluster that would cross
+    // the limit instead of walking the whole body.
+    for (const { segment } of graphemeSegmenter.segment(text)) {
+      const next = end + segment.length;
+      if (next > limit) break;
+      end = next;
+    }
+    return end;
+  } catch {
+    return clipAtCodeUnits(text, limit);
+  }
+}
+
+/**
+ * Clip to at most `limit` UTF-16 code units at a grapheme boundary. Clipping
+ * cannot create a lone surrogate, but it can split a ZWJ emoji, a flag, or a
+ * combining sequence: valid text that renders wrong and tokenizes differently.
+ * The marker is reserved by the caller, so `limit` is pure body budget.
+ */
+export function clip(text: string, limit: number): UnitRender {
+  if (text.length <= limit) return { text, omitted: 0 };
+  if (limit <= 0) return { text: "", omitted: text.length };
+  const end = clipEnd(text, limit);
   return { text: text.slice(0, end), omitted: text.length - end };
 }
 
