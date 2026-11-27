@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- A rendered transcript now tells the truth about truncation at every
+  granularity. Each clipped block gets a leading marker with the omitted
+  character count, and `truncated` is true whenever any marker was emitted, not
+  only when a whole block was dropped. The ledger records `truncationKind`,
+  `markers`, `charsOmitted`, `blocksDropped`, `imageCount`, and `imageBytes`.
+
+### Fixed
+
+- Tool-result images are no longer lost on a reseed. They are collected with
+  user attachments and named in the tool-result body, so the model can tell
+  which call produced the image.
+- A non-image attachment (PDF, audio, a URL reference, anything Muse cannot
+  forward) is named in the text instead of vanishing without a trace.
+- An empty tool result is `status="unknown"` with an explicit empty body, never
+  `status="ok"`.
+
 ## 1.2.0
 
 ### Fixed

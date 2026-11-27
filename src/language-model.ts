@@ -7,6 +7,7 @@ import type {
   LanguageModelV3StreamResult,
 } from "@ai-sdk/provider";
 import type { HarnessToolResult } from "./contract/index.js";
+import { base64ByteLength, toolResultContentParts } from "./attachments.js";
 import { resolveEffort, type ModelEffort } from "./effort.js";
 import { fingerprintTranscript, findCompactionFingerprint, reconcileTranscript } from "./fingerprint.js";
 import { nativeHistoryEnabled } from "./flags.js";
@@ -42,6 +43,16 @@ export const INSTRUCTIONS_OPTION = "museInstructions";
 /** How a full seed is rendered; the bench injects a legacy arm here. */
 export type TranscriptRenderer = (prompt: LanguageModelV3Prompt) => TranscriptRender;
 
+const EMPTY_RENDER: TranscriptRender = {
+  text: "",
+  toolBlocks: 0,
+  truncated: false,
+  markers: 0,
+  charsOmitted: 0,
+  blocksDropped: 0,
+  truncationKind: "none",
+};
+
 /** Mirrors OpenCode's `SessionRequestKind`: only `primary` drives the live turn. */
 export type RequestKind = "primary" | "compaction" | "title" | "generate";
 
@@ -69,6 +80,7 @@ export function needsFullSeed(input: {
 /** Convert an AI SDK tool result into the harness bridge shape. */
 export function toToolResult(result: ToolResult): HarnessToolResult {
   const output = result.output as Record<string, unknown> | undefined;
+  const images: Array<{ type: "image"; mediaType: string; data: string }> = [];
   let text = "";
   if (output && typeof output === "object") {
     if ((output.type === "text" || output.type === "error-text") && typeof output.value === "string") {
@@ -77,13 +89,13 @@ export function toToolResult(result: ToolResult): HarnessToolResult {
       // A denied tool never ran; the reason is the whole answer.
       text = typeof output.reason === "string" ? output.reason : "Tool execution was denied by the user.";
     } else if (output.type === "content" && Array.isArray(output.value)) {
-      text = output.value
-        .map((part) =>
-          part && typeof part === "object" && (part as Record<string, unknown>).type === "text"
-            ? String((part as Record<string, unknown>).text ?? "")
-            : "",
-        )
-        .join("");
+      // A tool result can carry images. The bridge accepts image blocks, so a
+      // screenshot survives the delta path instead of being flattened to text.
+      const parsed = toolResultContentParts(output.value);
+      text = parsed?.text ?? "";
+      for (const image of parsed?.images ?? []) {
+        images.push({ type: "image", mediaType: image.mediaType, data: image.data });
+      }
     } else if (output.type === "json" || output.type === "error-json") {
       text = JSON.stringify(output.value);
     } else {
@@ -94,7 +106,11 @@ export function toToolResult(result: ToolResult): HarnessToolResult {
   }
   const isError =
     output?.type === "error-text" || output?.type === "error-json" || output?.type === "execution-denied";
-  return { content: [{ type: "text", text }], isError };
+  const content: Array<HarnessToolResult["content"][number]> = [];
+  if (text.length > 0) content.push({ type: "text", text });
+  else if (images.length === 0) content.push({ type: "text", text: "(no content was returned)" });
+  content.push(...images);
+  return { content, isError };
 }
 
 function functionTools(options: LanguageModelV3CallOptions): LanguageModelV3FunctionTool[] {
@@ -324,12 +340,16 @@ export class MuseLanguageModel implements LanguageModelV3 {
     // Deliver a new user message: start a turn, or steer the running one.
     let seedFull = false;
     let seedReason = "first";
-    let rendered: TranscriptRender = { text: "", toolBlocks: 0, truncated: false };
+    let rendered: TranscriptRender = EMPTY_RENDER;
     // Send-to-ack for a fresh turn, left unset by a steer. This is the wait the
     // ack deadline competes with, so it includes a replayed admission.
     let admitMs: number | undefined;
+    let imageCount = 0;
+    let imageBytes = 0;
     const turn = latestUserTurn(fresh) ?? trailingInstruction(fresh);
     if (turn) {
+      imageCount = turn.images.length;
+      imageBytes = turn.images.reduce((sum, image) => sum + base64ByteLength(image.data), 0);
       // OpenCode marks the final allowed step with `toolChoice: none` and
       // appends `MAX_STEPS_PROMPT`. Muse obeys that only when no turn is in
       // flight: after tool results it keeps calling tools, and OpenCode refuses
@@ -396,9 +416,13 @@ export class MuseLanguageModel implements LanguageModelV3 {
         }
         rendered = seedFull
           ? this.render(options.prompt)
-          : { text: "", toolBlocks: 0, truncated: false };
+          : EMPTY_RENDER;
         const body = seedFull ? rendered.text : turn.text;
         const attachments = seedFull ? allImages(options.prompt) : turn.images;
+        if (seedFull) {
+          imageCount = attachments.length;
+          imageBytes = attachments.reduce((sum, image) => sum + base64ByteLength(image.data), 0);
+        }
         const text = live.prependPreamble(preamble) && preamble.length > 0
           ? `${preamble}\n\n${body}`
           : body;
@@ -440,6 +464,13 @@ export class MuseLanguageModel implements LanguageModelV3 {
       promptMessages: options.prompt.length,
       toolBlocks: rendered.toolBlocks,
       truncated: rendered.truncated,
+      truncationKind: rendered.truncationKind,
+      markers: rendered.markers,
+      charsOmitted: rendered.charsOmitted,
+      blocksDropped: rendered.blocksDropped,
+      imageCount,
+      imageBytes,
+      budgetBasis: "legacy" as const,
       hostFingerprint: this.registry.hostFingerprint,
       ...(admitMs === undefined ? {} : { admitMs }),
     };

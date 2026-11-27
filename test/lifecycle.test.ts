@@ -1902,6 +1902,25 @@ describe("toToolResult", () => {
       toToolResult({ toolCallId: "tc1", toolName: "t", output: { type: "json", value: { a: 1 } } }).content,
     ).toEqual([{ type: "text", text: '{"a":1}' }]);
   });
+
+  test("content images stay images and are named in the text", () => {
+    const result = toToolResult({
+      toolCallId: "tc1",
+      toolName: "shot",
+      output: {
+        type: "content",
+        value: [
+          { type: "text", text: "captured" },
+          { type: "file-data", mediaType: "image/png", data: "aGVsbG8=" },
+        ],
+      },
+    });
+    expect(result.content).toEqual([
+      { type: "text", text: "captured\n[image attached: image/png, 5 B]" },
+      { type: "image", mediaType: "image/png", data: "aGVsbG8=" },
+    ]);
+    expect(result.isError).toBe(false);
+  });
 });
 
 describe("turn start admission", () => {

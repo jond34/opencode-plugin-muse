@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
 import { needsFullSeed } from "../src/language-model.js";
-import { allImages } from "../src/prompt.js";
-import { promptHasHistory, renderTranscript } from "../src/transcript.js";
+import { allImages, latestUserTurn } from "../src/prompt.js";
+import { promptHasHistory, renderTranscript, renderTranscriptDetailed } from "../src/transcript.js";
 
 const asPrompt = (messages: unknown[]): LanguageModelV3Prompt =>
   messages as unknown as LanguageModelV3Prompt;
@@ -71,12 +71,17 @@ describe("renderTranscript", () => {
     expect(text.match(/<tool_result/g)).toHaveLength(1);
   });
 
-  test("truncates a long result with an explicit count", () => {
-    const text = renderTranscript(
-      asPrompt([call("t1"), result("t1", { type: "text", value: "x".repeat(100) })]),
-      { maxToolResultChars: 10 },
+  test("truncates a long result with an explicit count, marker first", () => {
+    const prompt = asPrompt([call("t1"), result("t1", { type: "text", value: "x".repeat(100) })]);
+    const rendered = renderTranscriptDetailed(prompt, { maxToolResultChars: 10 });
+    expect(rendered.text).toContain("[truncated: 90 chars omitted from the end of this block");
+    expect(rendered.text.indexOf("[truncated: 90 chars omitted")).toBeLessThan(
+      rendered.text.indexOf("xxxxxxxxxx"),
     );
-    expect(text).toContain("[truncated: 90 chars omitted]");
+    expect(rendered.truncated).toBe(true);
+    expect(rendered.markers).toBe(1);
+    expect(rendered.charsOmitted).toBe(90);
+    expect(rendered.truncationKind).toBe("block");
   });
 
   test("stays inside the total cap and says what it dropped", () => {
@@ -149,6 +154,81 @@ describe("renderTranscript", () => {
       user("second"),
     ]);
     expect(renderTranscript(prompt)).toBe("sys\n\nfirst\n\nack\n\nsecond");
+  });
+
+  test("a tool-result image is attached and named in the body", () => {
+    const prompt = asPrompt([
+      user("look"),
+      call("t1", "screenshot"),
+      result(
+        "t1",
+        {
+          type: "content",
+          value: [
+            { type: "text", text: "captured" },
+            { type: "file-data", mediaType: "image/png", data: "aGVsbG8=" },
+          ],
+        },
+        "screenshot",
+      ),
+    ]);
+    const rendered = renderTranscriptDetailed(prompt);
+    expect(rendered.text).toContain('status="ok"');
+    expect(rendered.text).toContain("[image attached: image/png");
+    expect(rendered.text).not.toMatch(/status="ok">\s*<\/tool_result>/);
+    expect(allImages(prompt)).toEqual([{ mediaType: "image/png", data: "aGVsbG8=" }]);
+  });
+
+  test("an empty successful result is unknown, not ok", () => {
+    const text = renderTranscript(asPrompt([call("t1"), result("t1", { type: "text", value: "" })]));
+    expect(text).toContain('status="unknown"');
+    expect(text).not.toContain('status="ok"');
+    expect(text).toContain("(no content was returned)");
+  });
+
+  test("a non-image attachment is named, not dropped", () => {
+    const prompt = asPrompt([
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "summarize this" },
+          {
+            type: "file",
+            mediaType: "application/pdf",
+            data: "JVBERi0xLjQK",
+            filename: "spec.pdf",
+          },
+        ],
+      },
+    ]);
+    const text = renderTranscript(prompt);
+    expect(text).toContain("[attachment omitted:");
+    expect(text).toContain("application/pdf");
+    expect(text).toContain("spec.pdf");
+    expect(allImages(prompt)).toEqual([]);
+    const turn = latestUserTurn(prompt)!;
+    expect(turn.text).toContain("[attachment omitted:");
+    expect(turn.images).toEqual([]);
+  });
+
+  test("a non-image tool output is stubbed, not silently dropped", () => {
+    const prompt = asPrompt([
+      call("t1", "pdf"),
+      result(
+        "t1",
+        {
+          type: "content",
+          value: [
+            { type: "text", text: "converted" },
+            { type: "file-url", url: "https://example.test/a.pdf" },
+          ],
+        },
+        "pdf",
+      ),
+    ]);
+    const text = renderTranscript(prompt);
+    expect(text).toContain("[attachment omitted: URL reference");
+    expect(allImages(prompt)).toEqual([]);
   });
 });
 

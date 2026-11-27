@@ -2,6 +2,7 @@ import type { LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/pr
 import type { HarnessEvent, HarnessFailure, HarnessToolBridge, HarnessToolResult } from "./contract/index.js";
 import type { LanguageAdapter, LanguageSession } from "./language.js";
 import type { HistoryCompactedEvent } from "./session.js";
+import type { TruncationKind } from "./transcript.js";
 import { StreamConverter } from "./convert.js";
 import { appendLedgerRow, appendUsage, type HistoryRow } from "./usage-ledger.js";
 import {
@@ -89,7 +90,15 @@ export interface StepStats {
   readonly renderedChars: number;
   readonly promptMessages: number;
   readonly toolBlocks: number;
+  /** True when any omission marker was emitted, at any granularity. */
   readonly truncated: boolean;
+  readonly truncationKind?: TruncationKind;
+  readonly markers?: number;
+  readonly charsOmitted?: number;
+  readonly blocksDropped?: number;
+  readonly imageCount?: number;
+  readonly imageBytes?: number;
+  readonly budgetBasis?: "legacy" | "plan";
   readonly hostFingerprint: string | null;
   /**
    * Wall ms from the `turn/start` send to its ack, as this step waited; a
@@ -699,6 +708,15 @@ export class LiveSession {
       promptMessages: this.stepStats.promptMessages,
       toolBlocks: this.stepStats.toolBlocks,
       truncated: this.stepStats.truncated,
+      ...(this.stepStats.truncationKind === undefined
+        ? {}
+        : { truncationKind: this.stepStats.truncationKind }),
+      ...(this.stepStats.markers === undefined ? {} : { markers: this.stepStats.markers }),
+      ...(this.stepStats.charsOmitted === undefined ? {} : { charsOmitted: this.stepStats.charsOmitted }),
+      ...(this.stepStats.blocksDropped === undefined ? {} : { blocksDropped: this.stepStats.blocksDropped }),
+      ...(this.stepStats.imageCount === undefined ? {} : { imageCount: this.stepStats.imageCount }),
+      ...(this.stepStats.imageBytes === undefined ? {} : { imageBytes: this.stepStats.imageBytes }),
+      ...(this.stepStats.budgetBasis === undefined ? {} : { budgetBasis: this.stepStats.budgetBasis }),
       hostFingerprint: this.stepStats.hostFingerprint,
       // Read-and-reset here, not at `beginStep`: a parked step writes no row, so
       // its fills belong to the next row that is. A row can therefore cover

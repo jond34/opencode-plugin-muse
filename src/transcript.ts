@@ -1,4 +1,5 @@
 import type { LanguageModelV3Prompt, LanguageModelV3ToolResultOutput } from "@ai-sdk/provider";
+import { toolResultContentParts, unsupportedFileNotice } from "./attachments.js";
 import { textOfContent } from "./shared.js";
 
 /**
@@ -22,9 +23,11 @@ export interface RenderOptions {
 
 const DEFAULT_MAX_TOOL_RESULT_CHARS = 8_000;
 const DEFAULT_MAX_TOTAL_CHARS = 120_000;
+/** Room kept for the largest omission marker the renderer can emit. */
+const MARKER_RESERVE = 128;
 
 const HARNESS_NOTE =
-  "[harness note] The tool calls and results below already ran. Their outputs are authoritative; do not repeat a call whose result is present.";
+  "[harness note] The tool calls and results below already ran. Their outputs are authoritative; do not repeat a call whose result is present. Content marked [truncated: ...] was omitted for size; do not reconstruct it from memory.";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -43,8 +46,15 @@ function clip(text: string, limit: number): { readonly text: string; readonly om
   return { text: text.slice(0, limit), omitted: text.length - limit };
 }
 
-function marker(omitted: number): string {
-  return `[truncated: ${omitted} chars omitted]`;
+/**
+ * The marker is self-describing and sits at the position of the loss: a
+ * partial block gets it before the retained text, because a trailing
+ * `[partial]` is the form readers and models skip. It says how much went and
+ * forbids answering from memory, so a marker is never decoration.
+ */
+function marker(omitted: number, where: "block" | "gap"): string {
+  const place = where === "block" ? " from the end of this block" : " here";
+  return `[truncated: ${omitted} chars omitted${place}; do not reconstruct them from memory.]`;
 }
 
 export function toolCallInputText(input: unknown): string {
@@ -65,11 +75,14 @@ export function toolCallInputText(input: unknown): string {
  */
 export function toolResultStatus(output: unknown): "ok" | "error" | "unknown" {
   if (!isRecord(output)) return "unknown";
-  return output.type === "error-text" ||
+  const isError =
+    output.type === "error-text" ||
     output.type === "error-json" ||
-    output.type === "execution-denied"
-    ? "error"
-    : "ok";
+    output.type === "execution-denied";
+  if (isError) return "error";
+  // `ok` is a claim that the result body is present. An empty body from a
+  // successful call cannot support that claim, so it is `unknown` instead.
+  return toolResultText(output).trim().length > 0 ? "ok" : "unknown";
 }
 
 /** The text a tool result carries, mirroring `toToolResult` in the model. */
@@ -89,13 +102,7 @@ export function toolResultText(output: unknown): string {
         return String(output.value);
       }
     case "content":
-      return Array.isArray(output.value)
-        ? output.value
-            .map((part) =>
-              isRecord(part) && part.type === "text" && typeof part.text === "string" ? part.text : "",
-            )
-            .join("")
-        : "";
+      return toolResultContentParts(output.value)?.text ?? "";
     default:
       return "";
   }
@@ -118,12 +125,34 @@ export function promptHasHistory(prompt: LanguageModelV3Prompt): boolean {
   return userMessages > 1;
 }
 
+export type TruncationKind = "none" | "block" | "transcript" | "images" | "mixed";
+
 export interface TranscriptRender {
   readonly text: string;
   /** Tool call/result blocks that made it into the body. */
   readonly toolBlocks: number;
-  /** True when the whole-transcript cap dropped at least one block. */
+  /** True when any omission marker was emitted, at any granularity. */
   readonly truncated: boolean;
+  /** Markers emitted, one per loss. */
+  readonly markers: number;
+  /** Characters omitted, summed across every marker. */
+  readonly charsOmitted: number;
+  /** Whole blocks the total cap dropped. */
+  readonly blocksDropped: number;
+  readonly truncationKind: TruncationKind;
+}
+
+/** Text for a user message, naming any attachment Muse cannot forward. */
+function userContentText(content: unknown): string {
+  const text = textOfContent(content);
+  if (!Array.isArray(content)) return text;
+  const notices: string[] = [];
+  for (const part of content) {
+    if (!isRecord(part) || part.type !== "file") continue;
+    const notice = unsupportedFileNotice(part);
+    if (notice !== undefined) notices.push(notice);
+  }
+  return [text, ...notices].filter((part) => part.length > 0).join("\n\n");
 }
 
 /**
@@ -147,6 +176,18 @@ export function renderTranscriptDetailed(
   const seenCalls = new Set<string>();
   const seenResults = new Set<string>();
   let toolBlocks = 0;
+  let markers = 0;
+  let charsOmitted = 0;
+  let blocksDropped = 0;
+  let blockMarkers = 0;
+  let gapMarkers = 0;
+
+  const noteLoss = (omitted: number, where: "block" | "gap"): void => {
+    markers += 1;
+    charsOmitted += omitted;
+    if (where === "block") blockMarkers += 1;
+    else gapMarkers += 1;
+  };
 
   const pushResult = (record: Record<string, unknown>): void => {
     const id = typeof record.toolCallId === "string" ? record.toolCallId : "";
@@ -155,9 +196,19 @@ export function renderTranscriptDetailed(
     const name = typeof record.toolName === "string" ? record.toolName : "";
     const output = record.output;
     const status = toolResultStatus(output);
-    const clipped = clip(toolResultText(output), maxToolResult);
-    const body =
-      clipped.omitted > 0 ? `${clipped.text}\n${marker(clipped.omitted)}` : clipped.text;
+    const raw = toolResultText(output);
+    const clipped = clip(raw, maxToolResult);
+    let body: string;
+    if (raw.trim().length === 0) {
+      // `status` is already `unknown` for this case; a body is still needed so
+      // the block does not look like a successful empty result.
+      body = "(no content was returned)";
+    } else if (clipped.omitted > 0) {
+      body = `${marker(clipped.omitted, "block")}\n${clipped.text}`;
+      noteLoss(clipped.omitted, "block");
+    } else {
+      body = clipped.text;
+    }
     blocks.push(
       `<tool_result id="${escapeAttribute(id)}" name="${escapeAttribute(name)}" status="${status}">\n${body}\n</tool_result>`,
     );
@@ -170,7 +221,7 @@ export function renderTranscriptDetailed(
       continue;
     }
     if (message.role === "user") {
-      const text = textOfContent(message.content);
+      const text = userContentText(message.content);
       if (text.length > 0) {
         userIndices.push(blocks.length);
         blocks.push(text);
@@ -196,8 +247,11 @@ export function renderTranscriptDetailed(
         if (id.length > 0) seenCalls.add(id);
         const name = typeof part.toolName === "string" ? part.toolName : "";
         const clipped = clip(toolCallInputText(part.input), maxToolResult);
-        const body =
-          clipped.omitted > 0 ? `${clipped.text}\n${marker(clipped.omitted)}` : clipped.text;
+        let body = clipped.text;
+        if (clipped.omitted > 0) {
+          body = `${marker(clipped.omitted, "block")}\n${clipped.text}`;
+          noteLoss(clipped.omitted, "block");
+        }
         blocks.push(
           `<tool_call id="${escapeAttribute(id)}" name="${escapeAttribute(name)}">${body}</tool_call>`,
         );
@@ -209,13 +263,13 @@ export function renderTranscriptDetailed(
   }
 
   const head = toolBlocks > 0 ? [HARNESS_NOTE] : [];
+  const headSize = head.reduce((sum, part, index) => sum + part.length + (index > 0 ? 2 : 0), 0);
   // Reserve room for the omission marker so the result stays inside the cap.
-  const effectiveMax = Math.max(0, maxTotal - 48);
-  const sizeOf = (parts: string[]): number =>
-    parts.reduce((sum, part, index) => sum + part.length + (index > 0 ? 2 : 0), 0);
+  const effectiveMax = Math.max(0, maxTotal - MARKER_RESERVE);
 
-  const assembled: string[] = [...head];
-  let used = sizeOf(head);
+  const headFits = headSize <= effectiveMax;
+  const assembled: string[] = headFits ? [...head] : [];
+  let used = headFits ? headSize : 0;
   let included = 0;
   for (const block of blocks) {
     const separator = assembled.length > 0 ? 2 : 0;
@@ -224,8 +278,26 @@ export function renderTranscriptDetailed(
     used += separator + block.length;
     included += 1;
   }
+
+  const kindOf = (): TruncationKind =>
+    gapMarkers > 0 && blockMarkers > 0
+      ? "mixed"
+      : gapMarkers > 0
+        ? "transcript"
+        : blockMarkers > 0
+          ? "block"
+          : "none";
+  const stats = () => ({
+    toolBlocks,
+    truncated: markers > 0,
+    markers,
+    charsOmitted,
+    blocksDropped,
+    truncationKind: kindOf(),
+  });
+
   if (included === blocks.length) {
-    return { text: assembled.join("\n\n"), toolBlocks, truncated: false };
+    return { text: assembled.join("\n\n"), ...stats() };
   }
 
   const newestUserIndex =
@@ -242,24 +314,26 @@ export function renderTranscriptDetailed(
     if (room < 0) {
       const clipped = clip(newestUser, Math.max(0, effectiveMax - 2));
       const omitted =
+        headSize +
         blocks
           .slice(included, newestUserIndex)
           .reduce((sum, block) => sum + block.length, 0) +
         droppedAfter +
         clipped.omitted;
+      if (omitted <= 0) return { text: clipped.text, ...stats() };
+      blocksDropped += blocks.length - 1;
+      noteLoss(omitted, "gap");
       return {
-        text: [clipped.text, marker(omitted)].join("\n\n"),
-        toolBlocks,
-        truncated: true,
+        text: [clipped.text, marker(omitted, "gap")].join("\n\n"),
+        ...stats(),
       };
     }
     // The harness note is helpful, but not worth the newest message's
     // headroom; when it cannot share the room it counts as omitted content.
     const prefix: string[] = [];
     let prefixUsed = 0;
-    const headSize = sizeOf(head);
-    const headFits = headSize <= room;
-    if (headFits) {
+    const rescueHeadFits = headSize <= room;
+    if (rescueHeadFits) {
       prefix.push(...head);
       prefixUsed = headSize;
     }
@@ -270,28 +344,33 @@ export function renderTranscriptDetailed(
       prefix.push(block);
       prefixUsed += separator + block.length;
     }
-    const prefixCount = prefix.length - (headFits ? head.length : 0);
+    const prefixCount = prefix.length - (rescueHeadFits ? head.length : 0);
     const omitted =
-      (headFits ? 0 : headSize) +
+      (rescueHeadFits ? 0 : headSize) +
       blocks
         .slice(prefixCount, newestUserIndex)
         .reduce((sum, block) => sum + block.length, 0) +
       droppedAfter;
+    if (omitted <= 0) return { text: [...prefix, newestUser].join("\n\n"), ...stats() };
+    blocksDropped += blocks.length - prefixCount - 1;
+    noteLoss(omitted, "gap");
     return {
-      text: [...prefix, marker(omitted), newestUser].join("\n\n"),
-      toolBlocks,
-      truncated: true,
+      text: [...prefix, marker(omitted, "gap"), newestUser].join("\n\n"),
+      ...stats(),
     };
   }
 
-  const omitted = blocks
-    .slice(included)
-    .reduce((sum, block) => sum + block.length, 0);
-  return {
-    text: [...assembled, marker(omitted)].join("\n\n"),
-    toolBlocks,
-    truncated: true,
-  };
+  const dropped = blocks.slice(included);
+  const omitted = dropped.reduce((sum, block) => sum + block.length, 0) + (headFits ? 0 : headSize);
+  if (omitted > 0) {
+    blocksDropped += dropped.filter((block) => block.length > 0).length;
+    noteLoss(omitted, "gap");
+    return {
+      text: [...assembled, marker(omitted, "gap")].join("\n\n"),
+      ...stats(),
+    };
+  }
+  return { text: assembled.join("\n\n"), ...stats() };
 }
 
 /** The rendered text; kept as the simple entry point for importers. */

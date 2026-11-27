@@ -40,8 +40,22 @@ export interface UsageEntry {
   readonly promptMessages?: number;
   /** Tool call/result blocks in the rendered body. */
   readonly toolBlocks?: number;
-  /** Whether the renderer dropped a tail block. */
+  /** True when any omission marker was emitted, at any granularity (P5b). */
   readonly truncated?: boolean;
+  /** What kind of loss the markers describe. */
+  readonly truncationKind?: "none" | "block" | "transcript" | "images" | "mixed";
+  /** Omission markers emitted, one per loss. */
+  readonly markers?: number;
+  /** Characters omitted, summed across every marker. */
+  readonly charsOmitted?: number;
+  /** Whole transcript blocks the cap dropped. */
+  readonly blocksDropped?: number;
+  /** Images attached to the turn, across both channels. */
+  readonly imageCount?: number;
+  /** Raw (decoded) bytes of those images. */
+  readonly imageBytes?: number;
+  /** How the replay budget was derived. `legacy` is the fixed 120k/8k pair. */
+  readonly budgetBasis?: "legacy" | "plan";
   readonly hostFingerprint?: string | null;
   /** Wall ms from the `turn/start` send to its ack; includes a replay. Absent when the step steered. */
   readonly admitMs?: number;
