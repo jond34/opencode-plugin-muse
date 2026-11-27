@@ -2234,6 +2234,59 @@ describe("ledger rows", () => {
     }
   }
 
+  test("the recorded seed hash follows the bytes sent, whitespace included", async () => {
+    // One directory per run: `lastRow` returns whatever row already exists, so
+    // two runs in one file would compare the first row with itself.
+    const run = async (promptText: string): Promise<Record<string, unknown>> => {
+      let row: Record<string, unknown> | undefined;
+      await withLedgerDirectory(async (directory) => {
+        const { host } = fakeHost({ "turn/start": { turnId: "native-turn" } });
+        const session = MuseHarnessSession.fromNativeSession(
+          host,
+          { sessionId: "oc", cwd: "/tmp" },
+          "native",
+        );
+        const adapter = {
+          listModels: async () => [],
+          openSession: async () => session,
+        } as unknown as MuseHarnessAdapter;
+        const registry = new MuseSessionRegistry(adapter);
+        const model = new MuseLanguageModel("muse-spark-1.3", {}, registry, "muse");
+        const stream = await model.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: promptText }] }],
+          tools: [BRIDGE_TOOL],
+          headers: {
+            [HEADERS.kind]: "primary",
+            [HEADERS.session]: "oc",
+            [HEADERS.directory]: "/tmp",
+          },
+        } as unknown as LanguageModelV3CallOptions);
+        try {
+          const native = registry.peek("oc")?.muse as MuseHarnessSession | undefined;
+          native?.handleNotification({
+            method: "turn/started",
+            params: { turnId: "native-turn", sessionId: "native" },
+          } as never);
+          say(native!, "m1", "ok", "ok");
+          finishTurn(native!, { inputTokens: 10, outputTokens: 5 });
+          row = await lastRow(directory);
+        } finally {
+          await registry.closeAll();
+          await stream.stream.cancel().catch(() => {});
+        }
+      });
+      if (row === undefined) throw new Error("no row");
+      return row;
+    };
+
+    const first = await run("hi");
+    const second = await run("hi ");
+    expect(first.seedHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(second.seedHash).toMatch(/^[0-9a-f]{64}$/);
+    // `trim()` used to make these identical; the body is the identity now.
+    expect(first.seedHash).not.toBe(second.seedHash);
+  });
+
   test("a written row carries the admission wait and the tail fill", async () => {
     await withLedgerDirectory(async (directory) => {
       const { host } = fakeHost({ "turn/start": { turnId: "native-turn" } });
@@ -2348,5 +2401,42 @@ describe("ledger rows", () => {
         await registry.closeAll();
       }
     });
+  });
+});
+
+/**
+ * T5/Q10: render memory belongs to the transcript it was chosen for.
+ *
+ * The seam is recalled by turn signature, which survives reordering but not a
+ * compaction or a rebuild. Keeping it after either one would choose a level
+ * and anchor for a transcript that no longer exists.
+ */
+describe("LiveSession render memory", () => {
+  const memory = { level: 1 as const, anchor: 2, anchorSignature: "sig" };
+
+  test("is cleared when the native session is rebuilt", async () => {
+    const { host } = fakeHost({ "turn/start": { turnId: "native-turn" } });
+    const session = MuseHarnessSession.fromNativeSession(host, { sessionId: "oc", cwd: "/tmp" }, "native");
+    const live = new LiveSession("oc", session);
+    try {
+      live.renderMemory = memory;
+      live.markNativeEmpty();
+      expect(live.renderMemory).toBeUndefined();
+    } finally {
+      await live.close();
+    }
+  });
+
+  test("is cleared when a native compaction becomes the history", async () => {
+    const { host } = fakeHost({ "turn/start": { turnId: "native-turn" } });
+    const session = MuseHarnessSession.fromNativeSession(host, { sessionId: "oc", cwd: "/tmp" }, "native");
+    const live = new LiveSession("oc", session);
+    try {
+      live.renderMemory = memory;
+      live.markNativeCheckpoint();
+      expect(live.renderMemory).toBeUndefined();
+    } finally {
+      await live.close();
+    }
   });
 });

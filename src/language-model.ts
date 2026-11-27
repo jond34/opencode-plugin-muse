@@ -14,7 +14,9 @@ import {
   fingerprintTranscript,
   findCompactionFingerprint,
   reconcileTranscript,
+  seedIdentity,
   sha256,
+  stableStringify,
 } from "./fingerprint.js";
 import { nativeHistoryEnabled } from "./flags.js";
 import { decideHistory, isToolOnlyRewrite } from "./history.js";
@@ -317,6 +319,21 @@ export class MuseLanguageModel implements LanguageModelV3 {
     // A mid-session native rewrite is only safe to heal at a new user turn: a
     // tool-loop continuation may finish on Muse's summary, but the next user
     // message must start from opencode's whole transcript.
+    const systemText = options.prompt
+      .filter((message) => message.role === "system")
+      .map((message) => (typeof message.content === "string" ? message.content : ""))
+      .join("\n\n");
+    // Everything that reaches the provider prefix without appearing in the
+    // rendered body: the model, the effort, the tool choice, and the tool
+    // schemas. Hashing them separately is what makes a schema rename or a
+    // tool_choice flip count as a changed identity.
+    const seedSettings = {
+      effort: effort ?? "",
+      toolChoice: options.toolChoice?.type ?? "auto",
+      tools: sha256(stableStringify(toolDefs)),
+      system: sha256(systemText),
+      preamble: preamble.length > 0 ? sha256(preamble) : "",
+    };
     // A native checkpoint already holds the history. Rebuilding it here would
     // close the session Muse is holding the history in, so pressure and a
     // Muse-side compaction are not reasons to reseed.
@@ -352,6 +369,10 @@ export class MuseLanguageModel implements LanguageModelV3 {
     let seedFull = false;
     let seedReason = "first";
     let rendered: TranscriptRender = EMPTY_RENDER;
+    // Identity of the bytes this step puts on the wire. Set where the body is
+    // built, so the ledger records the hash of what was sent rather than the
+    // hash of the prompt object it came from.
+    let wireSeedHash: string | null = null;
     // Send-to-ack for a fresh turn, left unset by a steer. This is the wait the
     // ack deadline competes with, so it includes a replayed admission.
     let admitMs: number | undefined;
@@ -390,6 +411,12 @@ export class MuseLanguageModel implements LanguageModelV3 {
                 })),
               ],
             },
+          });
+          wireSeedHash = seedIdentity({
+            rendered: turn.text,
+            model: this.modelId,
+            settings: seedSettings,
+            images: turn.images,
           });
         } catch {
           // The turn ended before the steer landed; fall through to a new one.
@@ -438,6 +465,12 @@ export class MuseLanguageModel implements LanguageModelV3 {
         const text = live.prependPreamble(preamble) && preamble.length > 0
           ? `${preamble}\n\n${body}`
           : body;
+        wireSeedHash = seedIdentity({
+          rendered: text,
+          model: this.modelId,
+          settings: seedSettings,
+          images: attachments,
+        });
         const turnId = `muse_turn_${Date.now()}_${Math.random().toString(36).slice(2)}`;
         const startAt = Date.now();
         try {
@@ -472,10 +505,6 @@ export class MuseLanguageModel implements LanguageModelV3 {
     live.promptLength = options.prompt.length;
     await this.registry.rememberTranscript(sessionID, fingerprints);
     const budget = legacyBudgetPlan();
-    const systemText = options.prompt
-      .filter((message) => message.role === "system")
-      .map((message) => (typeof message.content === "string" ? message.content : ""))
-      .join("\n\n");
     const stepStats = {
       renderedChars: (seedFull ? rendered.text : turn?.text ?? "").length,
       promptMessages: options.prompt.length,
@@ -490,6 +519,7 @@ export class MuseLanguageModel implements LanguageModelV3 {
       budgetBasis: budget.basis,
       systemHash: systemText.length > 0 ? sha256(systemText) : null,
       preambleHash: preamble.length > 0 ? sha256(preamble) : null,
+      seedHash: wireSeedHash,
       hostFingerprint: this.registry.hostFingerprint,
       ...(admitMs === undefined ? {} : { admitMs }),
     };

@@ -6,6 +6,8 @@ import {
   findCompactionFingerprint,
   promptContainsCompactionFingerprint,
   reconcileTranscript,
+  seedIdentity,
+  stableStringify,
 } from "../src/fingerprint.js";
 
 const asPrompt = (messages: unknown[]): LanguageModelV3Prompt =>
@@ -132,5 +134,93 @@ describe("reconcileTranscript", () => {
     ]);
     const prints = fingerprintTranscript(prompt);
     expect(reconcileTranscript(prints, prints, [], prompt)).toBe("same");
+  });
+});
+
+/**
+ * T5: the seed identity is the bytes sent, not the ids.
+ *
+ * A provider's cache matches a rendered prefix byte-for-byte (Anthropic) or
+ * after rendering (OpenAI). A chain of ids/status can be identical while the
+ * bytes differ, so the reseed identity is one hash over the rendered body,
+ * length-framed, with the prefix-affecting settings folded in.
+ */
+describe("seedIdentity", () => {
+  test("is stable for the same bytes and changes on one whitespace byte", () => {
+    const base = { rendered: "user: hi\ntool: 42", model: "muse-ember-1.0" };
+    const again = { rendered: "user: hi\ntool: 42", model: "muse-ember-1.0" };
+    expect(seedIdentity(base)).toBe(seedIdentity(again));
+    expect(seedIdentity({ ...base, rendered: `${base.rendered} ` })).not.toBe(seedIdentity(base));
+    // `trim()` would hide exactly this difference.
+    expect(seedIdentity({ ...base, rendered: `  ${base.rendered}` })).not.toBe(seedIdentity(base));
+  });
+
+  test("length-frames the fields, so a boundary cannot be forged", () => {
+    expect(seedIdentity({ rendered: "ab", model: "c" })).not.toBe(
+      seedIdentity({ rendered: "b", model: "ac" }),
+    );
+    expect(
+      seedIdentity({ rendered: "x", model: "m", settings: { a: "bc" } }),
+    ).not.toBe(seedIdentity({ rendered: "x", model: "m", settings: { ab: "c" } }));
+  });
+
+  test("covers settings and is insensitive to their key order", () => {
+    const one = seedIdentity({
+      rendered: "body",
+      model: "m",
+      settings: { effort: "high", toolChoice: "auto", tools: "abc" },
+    });
+    const reordered = seedIdentity({
+      rendered: "body",
+      model: "m",
+      settings: { tools: "abc", toolChoice: "auto", effort: "high" },
+    });
+    expect(one).toBe(reordered);
+    expect(
+      seedIdentity({ rendered: "body", model: "m", settings: { effort: "low", toolChoice: "auto", tools: "abc" } }),
+    ).not.toBe(one);
+  });
+
+  test("covers image bytes, not just their count", () => {
+    const first = seedIdentity({
+      rendered: "look",
+      model: "m",
+      images: [{ mediaType: "image/png", data: "AAAA" }],
+    });
+    const second = seedIdentity({
+      rendered: "look",
+      model: "m",
+      images: [{ mediaType: "image/png", data: "BBBB" }],
+    });
+    expect(first).not.toBe(second);
+  });
+
+  test("stableStringify sorts keys at every depth and keeps array order", () => {
+    expect(stableStringify({ b: 1, a: { d: 2, c: [3, { f: 4, e: 5 }] } })).toBe(
+      '{"a":{"c":[3,{"e":5,"f":4}],"d":2},"b":1}',
+    );
+    expect(stableStringify([2, 1])).toBe("[2,1]");
+  });
+});
+
+describe("reconciliation covers swapped tool bodies", () => {
+  test("two results exchanged under stable ids is a divergence", () => {
+    const before = asPrompt([
+      user("compare"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "a", toolName: "lookup", input: {} }] },
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "b", toolName: "lookup", input: {} }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "a", toolName: "lookup", output: { type: "text", value: "one" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "b", toolName: "lookup", output: { type: "text", value: "two" } }] },
+    ]);
+    const after = asPrompt([
+      user("compare"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "a", toolName: "lookup", input: {} }] },
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "b", toolName: "lookup", input: {} }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "a", toolName: "lookup", output: { type: "text", value: "two" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "b", toolName: "lookup", output: { type: "text", value: "one" } }] },
+    ]);
+    expect(
+      reconcileTranscript(fingerprintTranscript(before), fingerprintTranscript(after), [], after),
+    ).toBe("diverged");
   });
 });

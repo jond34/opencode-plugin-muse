@@ -161,6 +161,7 @@ describe("usage ledger", () => {
         budgetBasis: "legacy",
         systemHash: "a".repeat(64),
         preambleHash: "b".repeat(64),
+        seedHash: "c".repeat(64),
       }),
       env,
     );
@@ -178,6 +179,7 @@ describe("usage ledger", () => {
       budgetBasis: "legacy",
       systemHash: "a".repeat(64),
       preambleHash: "b".repeat(64),
+      seedHash: "c".repeat(64),
     });
     expect(Object.keys(row)).not.toContain("systemText");
   });

@@ -23,6 +23,66 @@ export function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
+/**
+ * Deterministic JSON for hashing: object keys sorted at every depth, array
+ * order kept, `undefined` object values dropped. A schema's key order is not
+ * content, and hashing it as if it were turns a stable prefix into a false
+ * reseed.
+ */
+export function stableStringify(value: unknown): string {
+  if (value === undefined) return "null";
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record)
+    .filter((key) => record[key] !== undefined)
+    .sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`).join(",")}}`;
+}
+
+export interface SeedIdentityInput {
+  /** Exactly the text payload written to the wire for this step. */
+  readonly rendered: string;
+  readonly model: string;
+  /**
+   * Request-level settings the provider treats as prefix-affecting: effort,
+   * tool choice, and a hash of the tool schemas. `undefined` values are
+   * omitted so an absent setting and an empty string stay distinct.
+   */
+  readonly settings?: Readonly<Record<string, string | number | boolean | null | undefined>>;
+  /** Image payloads as sent; hashed, never stored. */
+  readonly images?: readonly { readonly mediaType: string; readonly data: string }[];
+}
+
+/** `<len>:<bytes>` makes a field boundary unforgeable by content. */
+function frame(value: string): string {
+  return `${value.length}:${value}`;
+}
+
+/**
+ * The reseed identity: one hash of the bytes a seed sends.
+ *
+ * A provider decides cache reuse on the rendered prefix, byte-for-byte for
+ * Anthropic and after rendering for OpenAI, so the unit is the wire body, not
+ * the message ids. Length framing means no separator can be forged by content;
+ * settings that change the prefix without touching the body are folded in.
+ * `fingerprintTranscript` remains the reconciliation chain ("which turn
+ * diverged"), never this decision.
+ */
+export function seedIdentity(input: SeedIdentityInput): string {
+  const fields: string[] = ["muse-seed-v1", input.model, input.rendered];
+  const settings = input.settings ?? {};
+  const keys = Object.keys(settings)
+    .filter((key) => settings[key] !== undefined)
+    .sort();
+  fields.push(String(keys.length));
+  for (const key of keys) fields.push(key, JSON.stringify(settings[key]) ?? "null");
+  const images = input.images ?? [];
+  fields.push(String(images.length));
+  for (const image of images) fields.push(image.mediaType, sha256(image.data));
+  return sha256(fields.map(frame).join(""));
+}
+
 function fileSignature(part: Record<string, unknown>): string | undefined {
   if (part.type !== "file") return undefined;
   const mediaType = typeof part.mediaType === "string" ? part.mediaType : "application/octet-stream";
@@ -82,7 +142,7 @@ export function fingerprintTranscript(prompt: LanguageModelV3Prompt): string[] {
       const file = fileSignature(record);
       if (file !== undefined) chunks.push(file);
     }
-    const text = chunks.join("").trim();
+    const text = chunks.join("");
     if (text.length > 0) fingerprints.push(sha256(`${message.role}:${text}`));
 
     for (const part of message.content) {

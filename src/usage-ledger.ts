@@ -60,6 +60,8 @@ export interface UsageEntry {
   readonly systemHash?: string | null;
   /** sha256 of the agent/instruction preamble. Never the text itself. */
   readonly preambleHash?: string | null;
+  /** Reseed identity: hash of the exact body sent plus prefix settings. */
+  readonly seedHash?: string | null;
   readonly hostFingerprint?: string | null;
   /** Wall ms from the `turn/start` send to its ack; includes a replay. Absent when the step steered. */
   readonly admitMs?: number;

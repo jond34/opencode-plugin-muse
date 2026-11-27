@@ -104,6 +104,12 @@ export interface StepStats {
   readonly systemHash?: string | null;
   /** sha256 of the agent/instruction preamble; never the text itself. */
   readonly preambleHash?: string | null;
+  /**
+   * The reseed identity: one hash over the exact body sent, length-framed,
+   * with the prefix-affecting settings and image hashes folded in. Null when
+   * the step sent no body.
+   */
+  readonly seedHash?: string | null;
   readonly hostFingerprint: string | null;
   /**
    * Wall ms from the `turn/start` send to its ack, as this step waited; a
@@ -218,9 +224,15 @@ export class LiveSession {
     return this.nativeHasHistoryValue;
   }
 
-  /** Mark a just-rebuilt native session as carrying no prior context. */
+  /**
+   * Mark a just-rebuilt native session as carrying no prior context. The
+   * render memory goes with it: its seam and level described a different
+   * transcript, and reusing them would rewrite this seed's prefix for no
+   * reason (Q10).
+   */
   markNativeEmpty(): void {
     this.nativeHasHistoryValue = false;
+    this.renderMemoryValue = undefined;
   }
 
   /**
@@ -354,8 +366,13 @@ export class LiveSession {
     return this.nativeCheckpointValue;
   }
 
+  /**
+   * The native window is now the history. A compaction rewrote the transcript
+   * the cached seam was chosen for, so the next seed picks a fresh one (Q10).
+   */
   markNativeCheckpoint(): void {
     this.nativeCheckpointValue = true;
+    this.renderMemoryValue = undefined;
   }
 
   /**
@@ -738,6 +755,7 @@ export class LiveSession {
       ...(this.stepStats.budgetBasis === undefined ? {} : { budgetBasis: this.stepStats.budgetBasis }),
       ...(this.stepStats.systemHash === undefined ? {} : { systemHash: this.stepStats.systemHash }),
       ...(this.stepStats.preambleHash === undefined ? {} : { preambleHash: this.stepStats.preambleHash }),
+      ...(this.stepStats.seedHash === undefined ? {} : { seedHash: this.stepStats.seedHash }),
       hostFingerprint: this.stepStats.hostFingerprint,
       // Read-and-reset here, not at `beginStep`: a parked step writes no row, so
       // its fills belong to the next row that is. A row can therefore cover
