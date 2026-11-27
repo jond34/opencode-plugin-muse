@@ -1,5 +1,16 @@
 import type { LanguageModelV3Prompt, LanguageModelV3ToolResultOutput } from "@ai-sdk/provider";
 import { toolResultContentParts, unsupportedFileNotice } from "./attachments.js";
+import { contextIntegrityEnabled } from "./flags.js";
+import {
+  clip,
+  fittedMarker,
+  marker,
+  planRender,
+  type Level,
+  type PlanTurn,
+  type PlanUnit,
+  type RenderMemory,
+} from "./render-plan.js";
 import { textOfContent } from "./shared.js";
 
 /**
@@ -19,15 +30,31 @@ export interface RenderOptions {
   readonly maxToolResultChars?: number;
   /** Whole-transcript cap. Blocks past it are dropped with a marker. */
   readonly maxTotalChars?: number;
+  /** The seam the previous render chose, so this one can reuse it. */
+  readonly previous?: RenderMemory;
 }
 
 const DEFAULT_MAX_TOOL_RESULT_CHARS = 8_000;
 const DEFAULT_MAX_TOTAL_CHARS = 120_000;
-/** Room kept for the largest omission marker the renderer can emit. */
+/** Room kept for the largest omission marker the legacy renderer can emit. */
 const MARKER_RESERVE = 128;
 
 const HARNESS_NOTE =
   "[harness note] The tool calls and results below already ran. Their outputs are authoritative; do not repeat a call whose result is present. Content marked [truncated: ...] was omitted for size; do not reconstruct it from memory.";
+
+const EMPTY_RENDER: TranscriptRender = {
+  text: "",
+  toolBlocks: 0,
+  truncated: false,
+  markers: 0,
+  blockMarkers: 0,
+  gapMarkers: 0,
+  turnsOmitted: 0,
+  seamMoved: false,
+  charsOmitted: 0,
+  blocksDropped: 0,
+  truncationKind: "none",
+};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -42,28 +69,6 @@ function escapeAttribute(value: string): string {
 }
 
 /**
- * Clip without splitting a surrogate pair. A lone high surrogate becomes
- * U+FFFD on UTF-8 encode, and a provider that validates UTF-8 rejects the whole
- * turn. Grapheme clusters (ZWJ emoji, flags) may still split; only encoding
- * validity is guaranteed here.
- */
-function clip(text: string, limit: number): { readonly text: string; readonly omitted: number } {
-  if (text.length <= limit) return { text, omitted: 0 };
-  let end = limit;
-  // Step back while the code unit at the boundary is a low surrogate whose
-  // partner would be cut off.
-  while (end > 0 && end < text.length) {
-    const code = text.charCodeAt(end);
-    const isLow = code >= 0xdc00 && code <= 0xdfff;
-    if (!isLow) break;
-    const previous = text.charCodeAt(end - 1);
-    if (previous < 0xd800 || previous > 0xdbff) break;
-    end -= 1;
-  }
-  return { text: text.slice(0, end), omitted: text.length - end };
-}
-
-/**
  * Neutralize the only sequences that can close the envelope from inside a body.
  * Tool output is untrusted: a result containing `</tool_result>` could end its
  * own block and fabricate a role turn after it. Only the exact tag delimiters
@@ -75,31 +80,6 @@ function neutralizeEnvelope(text: string): string {
   });
 }
 
-/**
- * The marker is self-describing and sits at the position of the loss: a
- * partial block gets it before the retained text, because a trailing
- * `[partial]` is the form readers and models skip. It says how much went and
- * forbids answering from memory, so a marker is never decoration.
- */
-function marker(omitted: number, where: "block" | "gap"): string {
-  const place = where === "block" ? " from the end of this block" : " here";
-  return `[truncated: ${omitted} chars omitted${place}; do not reconstruct them from memory.]`;
-}
-
-/**
- * A marker that fits a cap smaller than the full sentence. A cap below even
- * `[truncated]` cannot carry a meaningful notice; the slice keeps the contract
- * that the rendered text never exceeds the requested cap.
- */
-function fittedMarker(omitted: number, where: "block" | "gap", maxChars: number): string {
-  const full = marker(omitted, where);
-  if (full.length <= maxChars) return full;
-  const short = `[truncated: ${omitted} chars omitted]`;
-  if (short.length <= maxChars) return short;
-  const compact = "[truncated]";
-  if (compact.length <= maxChars) return compact;
-  return compact.slice(0, Math.max(0, maxChars));
-}
 
 export function toolCallInputText(input: unknown): string {
   if (typeof input === "string") return input;
@@ -179,11 +159,25 @@ export interface TranscriptRender {
   readonly truncated: boolean;
   /** Markers emitted, one per loss. */
   readonly markers: number;
+  /** Markers for clipped bodies inside a kept turn. */
+  readonly blockMarkers: number;
+  /** Markers for whole turns or tool evidence removed at the seam. */
+  readonly gapMarkers: number;
+  /** Turns dropped before the seam, not counting the pinned head turn. */
+  readonly turnsOmitted: number;
+  /** True when the remembered seam had to move for this render. */
+  readonly seamMoved: boolean;
   /** Characters omitted, summed across every marker. */
   readonly charsOmitted: number;
   /** Whole blocks the total cap dropped. */
   readonly blocksDropped: number;
   readonly truncationKind: TruncationKind;
+  /** The seam and level this render chose, for the next render to reuse. */
+  readonly plan?: RenderMemory;
+  /** Which ladder level produced the body. */
+  readonly level?: Level;
+  /** True when a loss was disclosed into a budget too small to hold it. */
+  readonly budgetUnachievable?: boolean;
 }
 
 /** Text for a user message, naming any attachment Muse cannot forward. */
@@ -223,11 +217,11 @@ export function renderTranscriptDetailed(
     .filter((message) => message.role === "system")
     .map((message) => message.content)
     .filter((content) => content.length > 0);
-  if (systemBlocks.length === 0) return renderReplay(prompt, options);
+  if (systemBlocks.length === 0) return renderBody(prompt, options);
 
   const systemText = systemBlocks.join("\n\n");
   const maxTotal = Math.max(0, options.maxTotalChars ?? DEFAULT_MAX_TOTAL_CHARS);
-  const rest = renderReplay(
+  const rest = renderBody(
     prompt.filter((message) => message.role !== "system"),
     { ...options, maxTotalChars: Math.max(0, maxTotal - systemText.length - 2) },
   );
@@ -237,7 +231,262 @@ export function renderTranscriptDetailed(
   };
 }
 
-function renderReplay(prompt: LanguageModelV3Prompt, options: RenderOptions): TranscriptRender {
+/**
+ * The integrity flag names the policy, not the disclosure: `=0` restores the
+ * old prefix fill for one release so the two can be diffed. It is deleted once
+ * the differential suite agrees.
+ */
+function renderBody(prompt: LanguageModelV3Prompt, options: RenderOptions): TranscriptRender {
+  return contextIntegrityEnabled() ? renderWithPlan(prompt, options) : renderLegacyReplay(prompt, options);
+}
+
+/** A stable, cheap content digest: length plus an FNV-1a of the text. */
+function signatureOf(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return `${text.length}:${hash.toString(16)}`;
+}
+
+function textUnit(text: string): PlanUnit {
+  return {
+    kind: "text",
+    bodyChars: text.length,
+    tool: false,
+    read: () => ({ text, omitted: 0 }),
+  };
+}
+
+function noteUnit(text: string): PlanUnit {
+  return {
+    kind: "note",
+    bodyChars: text.length,
+    tool: false,
+    read: () => ({ text, omitted: 0 }),
+  };
+}
+
+function toolCallUnit(id: string, name: string, body: string): PlanUnit {
+  return {
+    kind: "tool-call",
+    bodyChars: body.length,
+    tool: true,
+    read(limit) {
+      const clipped = clip(body, limit);
+      const lead = clipped.omitted > 0 ? `${marker(clipped.omitted, "block")}\n` : "";
+      return {
+        text: `<tool_call id="${escapeAttribute(id)}" name="${escapeAttribute(name)}">${lead}${neutralizeEnvelope(clipped.text)}</tool_call>`,
+        omitted: clipped.omitted,
+      };
+    },
+  };
+}
+
+function toolResultUnit(id: string, name: string, status: string, body: string): PlanUnit {
+  const label = name.length > 0 ? name : "a tool call";
+  const open = `<tool_result id="${escapeAttribute(id)}" name="${escapeAttribute(name)}"`;
+  return {
+    kind: "tool-result",
+    bodyChars: body.length,
+    tool: true,
+    read(limit) {
+      const clipped = clip(body, limit);
+      let rendered: string;
+      if (body.trim().length === 0) {
+        // `status` is already `unknown` for this case; a body is still needed so
+        // the block does not look like a successful empty result.
+        rendered = "(no content was returned)";
+      } else if (clipped.omitted > 0) {
+        rendered = `${marker(clipped.omitted, "block")}\n${neutralizeEnvelope(clipped.text)}`;
+      } else {
+        rendered = neutralizeEnvelope(clipped.text);
+      }
+      return { text: `${open} status="${status}">\n${rendered}\n</tool_result>`, omitted: clipped.omitted };
+    },
+    stub() {
+      if (body.length === 0) {
+        return { text: `${open} status="${status}">\n(no content was recorded for this result)\n</tool_result>`, omitted: 0 };
+      }
+      const stubBody = `[truncated: ${body.length} chars omitted] the result of "${label}" is not in this transcript; re-run the call to recover it. Do not describe its contents from memory.`;
+      return { text: `${open} status="omitted">\n${stubBody}\n</tool_result>`, omitted: body.length };
+    },
+  };
+}
+
+/**
+ * Turn the prompt into eviction units.
+ *
+ * A turn starts at a user message. Tool calls and results inside a turn are
+ * separate units but one eviction unit: the plan never cuts between them. A
+ * repeated id with identical content is one unit; a divergent duplicate is
+ * renamed and keeps a note beside it, so nothing disappears silently.
+ */
+function buildTurns(
+  prompt: LanguageModelV3Prompt,
+  maxBody: number,
+): { turns: PlanTurn[]; headTurn: number } {
+  const turns: PlanTurn[] = [];
+  let units: PlanUnit[] = [];
+  let headTurn = -1;
+  const seenCalls = new Map<string, string>();
+  const seenResults = new Map<string, string>();
+
+  const flush = (): void => {
+    if (units.length === 0) return;
+    // Identity must survive appends: hash the turn's shape plus the head of its
+    // first unit, not its index, so a remembered seam is still findable after
+    // new turns arrive.
+    const shape = units.map((unit) => `${unit.kind}:${unit.bodyChars}`).join("|");
+    const lead = units[0]!.read(Math.min(maxBody, 512)).text;
+    turns.push({ units, signature: signatureOf(`${shape}\u0000${lead}`) });
+    units = [];
+  };
+
+  const alias = (id: string, seen: Map<string, string>): string => {
+    for (let index = 2; ; index += 1) {
+      const candidate = `${id}~${index}`;
+      if (!seen.has(candidate)) return candidate;
+    }
+  };
+
+  const pushResult = (record: Record<string, unknown>): void => {
+    const rawId = typeof record.toolCallId === "string" ? record.toolCallId : "";
+    const name = typeof record.toolName === "string" ? record.toolName : "";
+    const output = record.output;
+    const status = toolResultStatus(output);
+    const raw = toolResultText(output);
+    const signature = `${status}\u0000${raw}`;
+    let id = rawId;
+    if (rawId.length > 0) {
+      const prior = seenResults.get(rawId);
+      if (prior !== undefined) {
+        if (prior === signature) return;
+        id = alias(rawId, seenResults);
+        units.push(
+          noteUnit(
+            `[note: a second tool_result reused id "${rawId}"; it is kept as "${id}" so its content is not lost.]`,
+          ),
+        );
+        seenResults.set(id, signature);
+      } else {
+        seenResults.set(rawId, signature);
+      }
+    }
+    units.push(toolResultUnit(id, name, status, raw));
+  };
+
+  for (const message of prompt) {
+    if (message.role === "user") {
+      flush();
+      const text = userContentText(message.content);
+      if (text.length > 0) {
+        if (headTurn < 0) headTurn = turns.length;
+        units.push(textUnit(text));
+      }
+      continue;
+    }
+    if (message.role === "tool") {
+      for (const part of message.content) {
+        if (isRecord(part) && part.type === "tool-result") pushResult(part);
+      }
+      continue;
+    }
+    if (message.role !== "assistant") continue;
+    for (const part of message.content) {
+      if (!isRecord(part)) continue;
+      if (part.type === "text" && typeof part.text === "string") {
+        if (part.text.length > 0) units.push(textUnit(part.text));
+        continue;
+      }
+      if (part.type === "tool-call") {
+        const rawId = typeof part.toolCallId === "string" ? part.toolCallId : "";
+        const name = typeof part.toolName === "string" ? part.toolName : "";
+        const inputText = toolCallInputText(part.input);
+        let id = rawId;
+        if (rawId.length > 0) {
+          const prior = seenCalls.get(rawId);
+          if (prior !== undefined) {
+            if (prior === inputText) continue;
+            id = alias(rawId, seenCalls);
+            units.push(
+              noteUnit(
+                `[note: a second tool_call reused id "${rawId}"; it is kept as "${id}" so its content is not lost.]`,
+              ),
+            );
+            seenCalls.set(id, inputText);
+          } else {
+            seenCalls.set(rawId, inputText);
+          }
+        }
+        units.push(toolCallUnit(id, name, inputText));
+        continue;
+      }
+      if (part.type === "tool-result") pushResult(part);
+    }
+  }
+  flush();
+  return { turns, headTurn: headTurn < 0 ? 0 : headTurn };
+}
+
+function kindOf(blockMarkers: number, gapMarkers: number): TruncationKind {
+  if (gapMarkers > 0 && blockMarkers > 0) return "mixed";
+  if (gapMarkers > 0) return "transcript";
+  if (blockMarkers > 0) return "block";
+  return "none";
+}
+
+function renderWithPlan(prompt: LanguageModelV3Prompt, options: RenderOptions): TranscriptRender {
+  const maxBody = Math.max(0, options.maxToolResultChars ?? DEFAULT_MAX_TOOL_RESULT_CHARS);
+  const budget = Math.max(0, options.maxTotalChars ?? DEFAULT_MAX_TOTAL_CHARS);
+  const { turns, headTurn } = buildTurns(prompt, maxBody);
+  if (turns.length === 0) return EMPTY_RENDER;
+  const plan = planRender({
+    turns,
+    budget,
+    note: HARNESS_NOTE,
+    headTurn,
+    maxBodyChars: maxBody,
+    ...(options.previous === undefined ? {} : { memory: options.previous }),
+  });
+  const anchor = plan.memory.anchor;
+  let turnsOmitted = 0;
+  for (let index = 0; index < anchor && index < turns.length; index += 1) {
+    if (index !== headTurn) turnsOmitted += 1;
+  }
+  // A move is only a move when the old seam was still findable in this prompt.
+  // After a compaction or fork the signature is gone, which is a rebuild, not a
+  // hysteresis decision.
+  const seamMoved =
+    options.previous !== undefined &&
+    options.previous.anchorSignature.length > 0 &&
+    options.previous.anchorSignature !== plan.memory.anchorSignature &&
+    turns.some((turn) => turn.signature === options.previous!.anchorSignature);
+  return {
+    text: plan.parts.join("\n\n"),
+    toolBlocks: plan.toolBlocks,
+    truncated: plan.markers > 0,
+    markers: plan.markers,
+    blockMarkers: plan.blockMarkers,
+    gapMarkers: plan.gapMarkers,
+    turnsOmitted,
+    seamMoved,
+    charsOmitted: plan.charsOmitted,
+    blocksDropped: plan.blocksDropped,
+    truncationKind: kindOf(plan.blockMarkers, plan.gapMarkers),
+    plan: plan.memory,
+    level: plan.level,
+    budgetUnachievable: plan.budgetUnachievable,
+  };
+}
+
+/**
+ * The prefix fill this release replaces. Kept behind `MUSE_CONTEXT_INTEGRITY=0`
+ * for one commit so the differential suite can compare the two; it is deleted
+ * once that suite agrees.
+ */
+function renderLegacyReplay(prompt: LanguageModelV3Prompt, options: RenderOptions): TranscriptRender {
   const maxToolResult = Math.max(0, options.maxToolResultChars ?? DEFAULT_MAX_TOOL_RESULT_CHARS);
   const maxTotal = Math.max(0, options.maxTotalChars ?? DEFAULT_MAX_TOTAL_CHARS);
 
@@ -431,14 +680,28 @@ function renderReplay(prompt: LanguageModelV3Prompt, options: RenderOptions): Tr
    */
   const emit = (parts: string[], keptToolBlocks: number): TranscriptRender => {
     const kept = keptToolBlocks > 0 ? parts : parts.filter((part, index) => !(index === 0 && part === HARNESS_NOTE));
+    const text = kept.join("\n\n");
+    // A loss marker only counts if it is in the text. A marker inside a block
+    // that the cap then dropped is not a disclosure, and at a cap too small for
+    // the marker itself there is none.
+    const emitted = text.split("\n").filter((line) => line.startsWith("[truncat")).length;
+    // Split the emitted count back into its two shapes. The legacy path has no
+    // turn model, so `turnsOmitted` stays 0 and `blocksDropped` carries that
+    // information until the path is deleted.
+    const emittedBlock = emitted === 0 ? 0 : Math.min(blockMarkers, emitted);
+    const emittedGap = emitted - emittedBlock;
     return {
-      text: kept.join("\n\n"),
+      text,
       toolBlocks: keptToolBlocks,
-      truncated: markers > 0,
-      markers,
+      truncated: emitted > 0,
+      markers: emitted,
+      blockMarkers: emittedBlock,
+      gapMarkers: emittedGap,
+      turnsOmitted: 0,
+      seamMoved: false,
       charsOmitted,
       blocksDropped,
-      truncationKind: kindOf(),
+      truncationKind: emitted > 0 ? kindOf() : "none",
     };
   };
 

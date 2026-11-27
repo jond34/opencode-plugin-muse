@@ -1,0 +1,645 @@
+/**
+ * Where the replay budget goes, as a plan rather than an accumulator.
+ *
+ * The renderer used to fill a prefix: it kept the oldest blocks and dropped
+ * from the tail, then rescued the newest user turn. That keeps stale tool
+ * output and throws away the state the assistant just acted on, then bolts the
+ * newest question onto a transcript whose supporting evidence was evicted.
+ * Every harness surveyed in `scratch/plan/research-v2/03-eviction.md` pins the
+ * first user message and the newest turn and keeps a recent verbatim tail.
+ *
+ * This module chooses that boundary and how much of each unit survives; the
+ * renderer only serializes the result. The ladder is opencode's
+ * `TRANSCRIPT_LEVELS`: degrade proportionally, oldest-first, and never let the
+ * newest exchange vanish. A level is only raised when the previous one does
+ * not fit, and the seam between kept and dropped turns only moves when no
+ * level fits at the current seam — because moving the seam is what rewrites a
+ * cached prefix.
+ */
+
+/** Degradation steps, cheapest first. `0` is everything at full fidelity. */
+export type Level = 0 | 1 | 2 | 3 | 4;
+
+export interface UnitRender {
+  readonly text: string;
+  /** Characters of the unit's body this render dropped, before markup. */
+  readonly omitted: number;
+}
+
+/**
+ * One renderable block of the transcript.
+ *
+ * `read` is the only place a body is clipped, so the plan can re-render a unit
+ * at any limit without duplicating the clipping rules. `stub` exists only for
+ * units whose body can be replaced by a disclosed stub (tool results).
+ */
+export interface PlanUnit {
+  readonly kind: "text" | "tool-call" | "tool-result" | "note";
+  /** Body characters before any clip; what the unit would cost in full. */
+  readonly bodyChars: number;
+  readonly tool: boolean;
+  read(limit: number): UnitRender;
+  stub?(): UnitRender;
+}
+
+export interface PlanTurn {
+  readonly units: readonly PlanUnit[];
+  /** Content digest used to re-find this turn after a rewrite. */
+  readonly signature: string;
+}
+
+/** What the previous render chose, so the next one can stay put. */
+export interface RenderMemory {
+  readonly level: Level;
+  readonly anchor: number;
+  readonly anchorSignature: string;
+}
+
+export interface PlanInput {
+  readonly turns: readonly PlanTurn[];
+  /** Characters available to the replay body, including the harness note. */
+  readonly budget: number;
+  /** Adapter framing; dropped first because losing it loses no content. */
+  readonly note: string;
+  /** Index of the turn holding the first user message; always pinned. */
+  readonly headTurn: number;
+  /** The per-block cap the caller asked for, used at level 0. */
+  readonly maxBodyChars: number;
+  readonly memory?: RenderMemory;
+  /** Fraction of the budget a seam move must free to be worth it. */
+  readonly marginRatio?: number;
+}
+
+export interface PlanResult {
+  readonly parts: readonly string[];
+  readonly level: Level;
+  readonly markers: number;
+  readonly blockMarkers: number;
+  readonly gapMarkers: number;
+  readonly charsOmitted: number;
+  readonly blocksDropped: number;
+  readonly toolBlocks: number;
+  readonly budgetUnachievable: boolean;
+  readonly memory: RenderMemory;
+}
+
+/**
+ * Clip without splitting a surrogate pair. A lone high surrogate becomes
+ * U+FFFD on UTF-8 encode, and a provider that validates UTF-8 rejects the whole
+ * turn. Grapheme clusters (ZWJ emoji, flags) may still split; only encoding
+ * validity is guaranteed here.
+ */
+export function clip(text: string, limit: number): UnitRender {
+  if (text.length <= limit) return { text, omitted: 0 };
+  let end = limit;
+  // Step back while the code unit at the boundary is a low surrogate whose
+  // partner would be cut off.
+  while (end > 0 && end < text.length) {
+    const code = text.charCodeAt(end);
+    const isLow = code >= 0xdc00 && code <= 0xdfff;
+    if (!isLow) break;
+    const previous = text.charCodeAt(end - 1);
+    if (previous < 0xd800 || previous > 0xdbff) break;
+    end -= 1;
+  }
+  return { text: text.slice(0, end), omitted: text.length - end };
+}
+
+/**
+ * The marker is self-describing and sits at the position of the loss: a
+ * partial block gets it before the retained text, because a trailing
+ * `[partial]` is the form readers and models skip. It says how much went and
+ * what to do to get it back. It does not name a forbidden behaviour: a
+ * prohibition primes the behaviour (Q11, R3).
+ */
+export function marker(omitted: number, where: "block" | "gap"): string {
+  const place = where === "block" ? " from the end of this block" : " here";
+  return `[truncated: ${omitted} chars omitted${place}; re-run the tool to recover them.]`;
+}
+
+/** A marker for a whole span of tool evidence removed at level 3. */
+export function rangeMarker(omitted: number): string {
+  return `[truncated: ${omitted} chars of tool calls and results omitted here; re-run the tool to recover them.]`;
+}
+
+/**
+ * The shortest marker the contract treats as disclosure (Q5). At or above it a
+ * prefix of `[truncated` is emitted; below it the renderer emits nothing rather
+ * than a bare `[`, and the loss is reported through `budgetUnachievable`.
+ */
+export const MARKER_FLOOR = 9;
+
+/**
+ * A marker that fits a cap smaller than the full sentence. A cap below the
+ * floor cannot carry a recognisable notice, so it carries none and the result
+ * keeps the contract that the rendered text never exceeds the requested cap.
+ */
+export function fittedMarker(omitted: number, where: "block" | "gap", maxChars: number): string {
+  const full = marker(omitted, where);
+  if (full.length <= maxChars) return full;
+  const short = `[truncated: ${omitted} chars omitted]`;
+  if (short.length <= maxChars) return short;
+  const compact = "[truncated]";
+  if (compact.length <= maxChars) return compact;
+  if (maxChars < MARKER_FLOOR) return "";
+  return compact.slice(0, maxChars);
+}
+
+interface Selection {
+  readonly level: Level;
+  readonly parts: string[];
+  blockMarkers: number;
+  gapMarkers: number;
+  charsOmitted: number;
+  blocksDropped: number;
+  toolBlocks: number;
+  budgetUnachievable: boolean;
+}
+
+interface Layout {
+  /** The pinned head turn, when it falls before the kept tail. */
+  readonly head: readonly PlanUnit[];
+  readonly tail: readonly PlanUnit[];
+  /** Turns strictly between the head and the tail. */
+  readonly gap: readonly PlanUnit[];
+  readonly gapChars: number;
+}
+
+interface Reader {
+  read(unit: PlanUnit, limit: number): UnitRender;
+  stub(unit: PlanUnit): UnitRender | undefined;
+}
+
+function sizeOf(parts: readonly string[]): number {
+  let total = 0;
+  for (let index = 0; index < parts.length; index += 1) {
+    total += parts[index]!.length + (index > 0 ? 2 : 0);
+  }
+  return total;
+}
+
+function isBody(unit: PlanUnit): boolean {
+  return unit.kind === "tool-call" || unit.kind === "tool-result";
+}
+
+function makeReader(): Reader {
+  const cache = new Map<PlanUnit, Map<number, UnitRender | null>>();
+  return {
+    read(unit, limit) {
+      let byLimit = cache.get(unit);
+      if (byLimit === undefined) {
+        byLimit = new Map();
+        cache.set(unit, byLimit);
+      }
+      const hit = byLimit.get(limit);
+      if (hit !== undefined) {
+        // `null` is the memo for "this unit has no stub"; never returned here.
+        if (hit === null) return unit.read(limit);
+        return hit;
+      }
+      const rendered = unit.read(limit);
+      byLimit.set(limit, rendered);
+      return rendered;
+    },
+    stub(unit) {
+      if (unit.stub === undefined) return undefined;
+      let byLimit = cache.get(unit);
+      if (byLimit === undefined) {
+        byLimit = new Map();
+        cache.set(unit, byLimit);
+      }
+      const key = -1;
+      const hit = byLimit.get(key);
+      if (hit !== undefined && hit !== null) return hit;
+      const rendered = unit.stub();
+      byLimit.set(key, rendered);
+      return rendered;
+    },
+  };
+}
+
+function layoutFor(
+  turns: readonly PlanTurn[],
+  anchor: number,
+  headTurn: number,
+  reader: Reader,
+  maxBody: number,
+): Layout {
+  const tailStart = Math.max(0, Math.min(anchor, turns.length));
+  const tail: PlanUnit[] = [];
+  for (let index = tailStart; index < turns.length; index += 1) {
+    tail.push(...turns[index]!.units);
+  }
+  const head: PlanUnit[] = [];
+  const gap: PlanUnit[] = [];
+  let gapChars = 0;
+  for (let index = 0; index < tailStart; index += 1) {
+    const turn = turns[index]!;
+    if (index === headTurn) {
+      head.push(...turn.units);
+      continue;
+    }
+    for (const unit of turn.units) {
+      gap.push(unit);
+      gapChars += reader.read(unit, maxBody).text.length;
+    }
+  }
+  return { head, tail, gap, gapChars };
+}
+
+function appendUnits(
+  selection: Selection,
+  units: readonly PlanUnit[],
+  level: Level,
+  limit: number,
+  maxBody: number,
+  reader: Reader,
+): void {
+  let spanChars = 0;
+  let spanOpen = false;
+  const closeSpan = (): void => {
+    if (!spanOpen) return;
+    spanOpen = false;
+    selection.parts.push(rangeMarker(spanChars));
+    selection.blockMarkers += 1;
+    selection.charsOmitted += spanChars;
+    spanChars = 0;
+  };
+  for (const unit of units) {
+    if (level === 3 && (unit.kind === "tool-call" || unit.kind === "tool-result" || unit.kind === "note")) {
+      const whole = reader.read(unit, maxBody);
+      spanChars += whole.text.length;
+      if (whole.text.length > 0) selection.blocksDropped += 1;
+      spanOpen = true;
+      continue;
+    }
+    closeSpan();
+    const whole = level === 2 && unit.kind === "tool-result" ? reader.read(unit, limit) : undefined;
+    const stub = level === 2 && unit.kind === "tool-result" ? reader.stub(unit) : undefined;
+    // A stub carries a sentence of recovery instructions, so for a short
+    // result it costs more than the body it replaces. Paying that cost would
+    // make the ladder degrade the transcript and still overflow.
+    const rendered = stub !== undefined && whole !== undefined && stub.text.length < whole.text.length ? stub : (whole ?? reader.read(unit, limit));
+    if (rendered.text.length > 0) selection.parts.push(rendered.text);
+    if (rendered.omitted > 0) {
+      selection.blockMarkers += 1;
+      selection.charsOmitted += rendered.omitted;
+    }
+    if (unit.tool) selection.toolBlocks += 1;
+  }
+  closeSpan();
+}
+
+function buildLevel(
+  level: Level,
+  layout: Layout,
+  noteText: string,
+  limit: number,
+  maxBody: number,
+  reader: Reader,
+): Selection {
+  const selection: Selection = {
+    level,
+    parts: [],
+    blockMarkers: 0,
+    gapMarkers: 0,
+    charsOmitted: 0,
+    blocksDropped: 0,
+    toolBlocks: 0,
+    budgetUnachievable: false,
+  };
+  if (noteText.length > 0) selection.parts.push(noteText);
+  appendUnits(selection, layout.head, level, limit, maxBody, reader);
+  if (layout.gapChars > 0) {
+    selection.parts.push(marker(layout.gapChars, "gap"));
+    selection.gapMarkers += 1;
+    selection.charsOmitted += layout.gapChars;
+    for (const unit of layout.gap) {
+      if (reader.read(unit, maxBody).text.length > 0) selection.blocksDropped += 1;
+    }
+  }
+  appendUnits(selection, layout.tail, level, limit, maxBody, reader);
+  return selection;
+}
+
+/**
+ * Level 1: clip long bodies harder until the whole transcript fits.
+ *
+ * The limit is shared by every body, so a single huge result cannot starve the
+ * rest. Bodies shorter than the limit are not touched at all — clipping a
+ * 10-character body to make room for an 80-character marker would cost more
+ * than it saves. The descent is bounded; if it cannot reach the budget, level 1
+ * reports failure and the ladder moves on.
+ */
+function fitTight(
+  layout: Layout,
+  noteText: string,
+  maxBody: number,
+  budget: number,
+  reader: Reader,
+): Selection | undefined {
+  const bodies = [...layout.head, ...layout.tail].filter(isBody);
+  let limit = maxBody;
+  for (let step = 0; step < 24; step += 1) {
+    const selection = buildLevel(1, layout, noteText, limit, maxBody, reader);
+    const size = sizeOf(selection.parts);
+    if (size <= budget) return selection;
+    if (limit === 0) return undefined;
+    const deficit = size - budget;
+    const shrinkable = bodies.filter((unit) => unit.bodyChars > limit).length;
+    if (shrinkable === 0) {
+      // Jump to the longest body that is not clipped yet, then clip it.
+      let next = 0;
+      for (const unit of bodies) {
+        if (unit.bodyChars <= limit && unit.bodyChars > next) next = unit.bodyChars;
+      }
+      limit = next > 0 ? next - 1 : 0;
+      continue;
+    }
+    limit = Math.max(0, limit - Math.max(1, Math.ceil(deficit / shrinkable)));
+  }
+  return undefined;
+}
+
+function tryLevel(
+  level: Level,
+  layout: Layout,
+  budget: number,
+  note: string,
+  maxBody: number,
+  reader: Reader,
+): Selection | undefined {
+  const keptUnits = [...layout.head, ...layout.tail];
+  const noteWanted = level <= 2 && keptUnits.some((unit) => unit.tool);
+  const attempts = noteWanted ? [note, ""] : [""];
+  for (const noteText of attempts) {
+    const selection =
+      level === 1
+        ? fitTight(layout, noteText, maxBody, budget, reader)
+        : buildLevel(level, layout, noteText, maxBody, maxBody, reader);
+    if (selection !== undefined && sizeOf(selection.parts) <= budget) return selection;
+    if (noteText.length === 0) break;
+  }
+  return undefined;
+}
+
+function droppedChars(
+  turns: readonly PlanTurn[],
+  kept: ReadonlySet<PlanUnit>,
+  maxBody: number,
+  reader: Reader,
+): { chars: number; blocks: number } {
+  let chars = 0;
+  let blocks = 0;
+  for (const turn of turns) {
+    for (const unit of turn.units) {
+      if (kept.has(unit)) continue;
+      const whole = reader.read(unit, maxBody);
+      chars += whole.text.length;
+      if (whole.text.length > 0) blocks += 1;
+    }
+  }
+  return { chars, blocks };
+}
+
+function levelFourSelection(
+  turns: readonly PlanTurn[],
+  headTurn: number,
+  budget: number,
+  maxBody: number,
+  reader: Reader,
+): Selection {
+  const last = turns.length - 1;
+  const newest = turns[last]!;
+  const textUnits = newest.units.filter((unit) => unit.kind === "text");
+  // Never a lone tool unit: a result without its call teaches the model that
+  // results arrive unexplained. If the newest turn has no text, it gets the
+  // marker and nothing else.
+  const source = new Set(textUnits);
+  const newestText = [...source]
+    .map((unit) => reader.read(unit, maxBody).text)
+    .filter((text) => text.length > 0)
+    .join("\n\n");
+  const headUnits =
+    headTurn !== last && turns[headTurn] !== undefined
+      ? turns[headTurn]!.units.filter((unit) => unit.kind === "text")
+      : [];
+  const headText = headUnits
+    .map((unit) => reader.read(unit, maxBody).text)
+    .filter((text) => text.length > 0)
+    .join("\n\n");
+
+  const attempt = (includeHead: boolean): Selection | undefined => {
+    const headPart = includeHead ? headText : "";
+    const reserved = headPart.length > 0 ? headPart.length + 2 : 0;
+    const available = Math.max(0, budget - reserved);
+    const keptSet = new Set([...source, ...(includeHead ? headUnits : [])]);
+    const dropped = droppedChars(turns, keptSet, maxBody, reader);
+
+    // The notice's fitted length depends on what is kept, and what is kept
+    // depends on the room the notice leaves. Reserve a notice first when loss
+    // is certain, then iterate to the fixed point.
+    const fit = (roomForText: number): { kept: string; notice: string; omitted: number } => {
+      const clipped = clip(newestText, Math.max(0, roomForText));
+      const omitted = dropped.chars + clipped.omitted;
+      // The two separator characters are only spent when there is retained text
+      // to separate the notice from; a lone marker may use the whole budget.
+      const room =
+        available - clipped.text.length - (clipped.text.length > 0 ? 2 : 0);
+      const notice = omitted > 0 ? fittedMarker(omitted, "gap", Math.max(0, room)) : "";
+      return { kept: clipped.text, notice, omitted };
+    };
+    const certain = dropped.chars > 0 || newestText.length + 2 > available;
+    if (
+      includeHead &&
+      certain &&
+      fittedMarker(dropped.chars + newestText.length, "gap", budget).length > 0 &&
+      fittedMarker(dropped.chars + newestText.length, "gap", available).length === 0
+    ) {
+      // The head fits only by spending the room a recognisable marker needs.
+      // A marker outranks a few characters of the newest question: silence is
+      // the one outcome the contract forbids (Q5).
+      return undefined;
+    }
+    const seed = certain ? fittedMarker(dropped.chars + newestText.length, "gap", available) : "";
+    let state = fit(Math.max(0, available - (seed.length > 0 ? seed.length + 2 : 0)));
+    for (let pass = 0; pass < 3; pass += 1) {
+      const room = Math.max(0, available - (state.notice.length > 0 ? state.notice.length + 2 : 0));
+      const next = fit(room);
+      if (next.kept === state.kept && next.notice === state.notice) break;
+      state = next;
+    }
+
+    let parts = [headPart, state.notice, state.kept].filter((part) => part.length > 0);
+    if (sizeOf(parts) > budget) {
+      state = fit(0);
+      parts = [headPart, state.notice, state.kept].filter((part) => part.length > 0);
+    }
+
+    const overflow = newestText.length - state.kept.length;
+    // The head is dropped only when the newest exchange itself is what does
+    // not fit. If the newest message alone exceeds the budget, clipping it is
+    // forced and the pinned first message still fits beside it.
+    const forced = newestText.length + 2 > available;
+    if (includeHead && overflow > 0 && !forced) return undefined;
+    if (sizeOf(parts) > budget) return undefined;
+    return {
+      level: 4,
+      parts,
+      blockMarkers: 0,
+      // Consecutive losses are one gap; `truncated` must mean a marker is in
+      // the text, so an empty notice (a cap too small to hold it) is not one.
+      gapMarkers: state.notice.length > 0 ? 1 : 0,
+      charsOmitted: state.omitted,
+      blocksDropped: dropped.blocks,
+      toolBlocks: 0,
+      budgetUnachievable: state.omitted > 0 && state.notice.length === 0,
+    };
+  };
+
+  const withHead = headText.length > 0 ? attempt(true) : undefined;
+  return withHead ?? attempt(false)!;
+}
+
+function recall(memory: RenderMemory | undefined, turns: readonly PlanTurn[]): number | undefined {
+  if (memory === undefined || memory.anchorSignature.length === 0) return undefined;
+  // Identity, not index: turns are only appended, so the stored index drifts.
+  // Look up the signature and take the newest match, which is the turn that
+  // was last when the seam was chosen.
+  for (let index = turns.length - 1; index >= 0; index -= 1) {
+    if (turns[index]!.signature === memory.anchorSignature) return index;
+  }
+  return undefined;
+}
+
+function seamDropped(
+  turns: readonly PlanTurn[],
+  anchor: number,
+  headTurn: number,
+  maxBody: number,
+  reader: Reader,
+): number {
+  let total = 0;
+  for (let index = 0; index < anchor && index < turns.length; index += 1) {
+    if (index === headTurn) continue;
+    for (const unit of turns[index]!.units) total += reader.read(unit, maxBody).text.length;
+  }
+  return total;
+}
+
+/**
+ * Choose the render plan.
+ *
+ * Order of preference: the remembered seam (so a cache prefix does not move
+ * without reason), the most turns that fit at the lowest level, and only then
+ * level 4. A seam move must free at least `marginRatio` of the budget, the
+ * `clear_at_least` rule from Anthropic's cache; a small overflow is absorbed by
+ * the ladder first, because a level change rewrites less of the prefix than
+ * dropping a turn does not — see the note in the STATE ledger for T1.
+ */
+export function planRender(input: PlanInput): PlanResult {
+  const turns = input.turns;
+  const budget = Math.max(0, input.budget);
+  const maxBody = Math.max(0, input.maxBodyChars);
+  const reader = makeReader();
+  if (turns.length === 0) {
+    return {
+      parts: [],
+      level: 0,
+      markers: 0,
+      blockMarkers: 0,
+      gapMarkers: 0,
+      charsOmitted: 0,
+      blocksDropped: 0,
+      toolBlocks: 0,
+      budgetUnachievable: false,
+      memory: { level: 0, anchor: 0, anchorSignature: "" },
+    };
+  }
+  const last = turns.length - 1;
+  const headTurn = Math.max(0, Math.min(input.headTurn, last));
+  const margin = input.marginRatio ?? 0.3;
+
+  const attempted = new Map<string, Selection | undefined>();
+  const fitAt = (level: Level, anchor: number): Selection | undefined => {
+    const key = `${level}:${anchor}`;
+    if (attempted.has(key)) return attempted.get(key);
+    const layout = layoutFor(turns, anchor, headTurn, reader, maxBody);
+    const selection = tryLevel(level, layout, budget, input.note, maxBody, reader);
+    attempted.set(key, selection);
+    return selection;
+  };
+  /** Smallest seam in [lo, hi] that fits at this level. */
+  const firstFitting = (level: Level, lo: number, hi: number): number | undefined => {
+    // Linear, not binary: pinning the head turn means fittability is not
+    // monotone in the seam, and there is one seam per user turn.
+    for (let anchor = lo; anchor <= hi; anchor += 1) {
+      if (fitAt(level, anchor) !== undefined) return anchor;
+    }
+    return undefined;
+  };
+  const lowestLevelAt = (anchor: number): Selection | undefined => {
+    for (const level of [0, 1, 2, 3] as const) {
+      const selection = fitAt(level, anchor);
+      if (selection !== undefined) return selection;
+    }
+    return undefined;
+  };
+
+  let chosen: { selection: Selection; anchor: number } | undefined;
+  const remembered = recall(input.memory, turns);
+  if (remembered !== undefined) {
+    const selection = lowestLevelAt(remembered);
+    if (selection !== undefined) {
+      chosen = { selection, anchor: remembered };
+    } else {
+      // No level fits at the remembered seam, so it must move. Move it far
+      // enough that the freed content pays for the cache rewrite.
+      const base = seamDropped(turns, remembered, headTurn, maxBody, reader);
+      const target = margin * budget;
+      for (let anchor = remembered + 1; anchor <= last; anchor += 1) {
+        const candidate = lowestLevelAt(anchor);
+        if (candidate === undefined) continue;
+        const freed = seamDropped(turns, anchor, headTurn, maxBody, reader) - base;
+        if (freed >= target || anchor === last) {
+          chosen = { selection: candidate, anchor };
+          break;
+        }
+      }
+    }
+  }
+  if (chosen === undefined) {
+    // Level-major, like opencode's ladder: at the lowest level, keep the
+    // longest suffix that fits; only when no suffix fits at that level does
+    // the ladder degrade further. A level change rewrites less of the prefix
+    // than dropping a turn does not — it degrades bodies inside turns that
+    // stay, so it is tried per seam first.
+    for (const level of [0, 1, 2, 3] as const) {
+      const seam = firstFitting(level, 0, last);
+      if (seam === undefined) continue;
+      chosen = { selection: fitAt(level, seam)!, anchor: seam };
+      break;
+    }
+  }
+  if (chosen === undefined) {
+    chosen = { selection: levelFourSelection(turns, headTurn, budget, maxBody, reader), anchor: last };
+  }
+
+  const { selection, anchor } = chosen;
+  return {
+    parts: selection.parts,
+    level: selection.level,
+    markers: selection.blockMarkers + selection.gapMarkers,
+    blockMarkers: selection.blockMarkers,
+    gapMarkers: selection.gapMarkers,
+    charsOmitted: selection.charsOmitted,
+    blocksDropped: selection.blocksDropped,
+    toolBlocks: selection.toolBlocks,
+    budgetUnachievable: selection.budgetUnachievable,
+    memory: {
+      level: selection.level,
+      anchor,
+      anchorSignature: turns[anchor]?.signature ?? "",
+    },
+  };
+}

@@ -30,6 +30,7 @@ import {
 import {
   promptHasHistory,
   renderTranscriptDetailed,
+  type RenderOptions,
   type TranscriptRender,
 } from "./transcript.js";
 import { appendUsage } from "./usage-ledger.js";
@@ -47,13 +48,17 @@ export const AGENT_OPTION = "museAgent";
 export const INSTRUCTIONS_OPTION = "museInstructions";
 
 /** How a full seed is rendered; the bench injects a legacy arm here. */
-export type TranscriptRenderer = (prompt: LanguageModelV3Prompt) => TranscriptRender;
+export type TranscriptRenderer = (prompt: LanguageModelV3Prompt, options?: RenderOptions) => TranscriptRender;
 
 const EMPTY_RENDER: TranscriptRender = {
   text: "",
   toolBlocks: 0,
   truncated: false,
   markers: 0,
+  blockMarkers: 0,
+  gapMarkers: 0,
+  turnsOmitted: 0,
+  seamMoved: false,
   charsOmitted: 0,
   blocksDropped: 0,
   truncationKind: "none",
@@ -421,8 +426,9 @@ export class MuseLanguageModel implements LanguageModelV3 {
           });
         }
         rendered = seedFull
-          ? this.render(options.prompt)
+          ? this.render(options.prompt, { previous: live.renderMemory })
           : EMPTY_RENDER;
+        if (seedFull && rendered.plan !== undefined) live.renderMemory = rendered.plan;
         const body = seedFull ? rendered.text : turn.text;
         const attachments = seedFull ? allImages(options.prompt) : turn.images;
         if (seedFull) {

@@ -1,6 +1,7 @@
 import type { LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/provider";
 import type { HarnessEvent, HarnessFailure, HarnessToolBridge, HarnessToolResult } from "./contract/index.js";
 import type { LanguageAdapter, LanguageSession } from "./language.js";
+import type { RenderMemory } from "./render-plan.js";
 import type { HistoryCompactedEvent } from "./session.js";
 import type { TruncationKind } from "./transcript.js";
 import { StreamConverter } from "./convert.js";
@@ -171,6 +172,7 @@ export class LiveSession {
   private lastPromptLength = 0;
   private transcript: string[] = [];
   private compactions: string[] = [];
+  private renderMemoryValue: RenderMemory | undefined;
   private counter = 0;
   private parkTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
@@ -295,6 +297,19 @@ export class LiveSession {
 
   setTranscriptFingerprints(fingerprints: readonly string[]): void {
     this.transcript = [...fingerprints];
+  }
+
+  /**
+   * The seam and level the last full seed chose. Reusing it keeps the cached
+   * prefix stable across reseeds; a rebuilt native session starts from none,
+   * which is right because its cache is gone too.
+   */
+  get renderMemory(): RenderMemory | undefined {
+    return this.renderMemoryValue;
+  }
+
+  set renderMemory(value: RenderMemory | undefined) {
+    this.renderMemoryValue = value;
   }
 
   /** Compaction summaries this session produced, for rewrite detection. */
