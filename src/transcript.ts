@@ -37,7 +37,7 @@ const DEFAULT_MAX_TOOL_RESULT_CHARS = 8_000;
 const DEFAULT_MAX_TOTAL_CHARS = 120_000;
 
 const HARNESS_NOTE =
-  "[harness note] The tool calls and results below already ran. Their outputs are authoritative; do not repeat a call whose result is present. Content marked [truncated: ...] was omitted for size; do not reconstruct it from memory.";
+  "[harness note] The tool calls and results below already ran. Their outputs are authoritative; do not repeat a call whose result is present. Content marked [truncated: ...] was omitted for size; the full transcript is still in this session.";
 
 const EMPTY_RENDER: TranscriptRender = {
   text: "",

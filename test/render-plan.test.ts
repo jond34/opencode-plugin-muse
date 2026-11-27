@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import fc from "fast-check";
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
 import { renderTranscriptDetailed, type TranscriptRender } from "../src/transcript.js";
-import { clip, clipAtCodeUnits } from "../src/render-plan.js";
+import { clip, clipAtCodeUnits, fittedMarker, marker } from "../src/render-plan.js";
 
 /**
  * T1: suffix retention as a ladder.
@@ -180,6 +180,63 @@ describe("T1: the plan keeps the newest turn and discloses every loss", () => {
     expect(tiny.truncated).toBe(true);
     expect(tiny.markers).toBe(0);
     expect(tiny.budgetUnachievable).toBe(true);
+
+    // 9 is the cap that used to emit `[truncate`, which reads as the imperative
+    // rather than the adjective. Below the floor the marker is suppressed
+    // entirely rather than split, and the loss is reported out of band
+    // (research-v5/15).
+    const nine = renderTranscriptDetailed(prompt, { maxTotalChars: 9 });
+    expect(nine.text).not.toContain("[truncate");
+    expect(nine.truncated).toBe(true);
+    expect(nine.markers).toBe(0);
+    expect(nine.budgetUnachievable).toBe(true);
+  });
+
+  test("a fitted marker keeps whole words and steps down by unit", () => {
+    expect(fittedMarker(123, "gap", 9)).toBe("");
+    expect(fittedMarker(123, "gap", 10)).toBe("[truncated");
+    expect(fittedMarker(123, "gap", 11)).toBe("[truncated]");
+    expect(fittedMarker(123, "gap", 46)).toBe("[truncated]");
+    expect(fittedMarker(123, "gap", 47)).toBe("[truncated: 123 chars of earlier turns omitted]");
+    expect(fittedMarker(123, "gap", 95)).toBe(marker(123, "gap"));
+  });
+
+  test("the gap marker names the session, not a recovery the reader cannot perform", () => {
+    const turns: Array<[string, string]> = [];
+    for (let index = 0; index < 8; index += 1) turns.push([`turn-${index}`, "y".repeat(500)]);
+    const rendered = renderTranscriptDetailed(conversation(turns, "stop and summarise"), {
+      maxTotalChars: 1_800,
+      maxToolResultChars: 200,
+    });
+
+    const gap = rendered.text
+      .split("\n")
+      .find((line) => line.includes("of earlier turns omitted"));
+    expect(gap).toBeDefined();
+    expect(gap).toContain("the full transcript is still in this session.");
+    // Re-running restores neither the dropped user turns nor the dropped
+    // assistant text, and a tool call can have side effects (P-8).
+    expect(rendered.text).not.toContain("re-run the tool");
+    expect(rendered.text).not.toContain("restore them");
+    expect(rendered.text).not.toContain("recover them");
+  });
+
+  test("the level-3 span marker carries the same true recovery", () => {
+    const messages: unknown[] = [user("start here")];
+    for (let index = 0; index < 12; index += 1) {
+      messages.push(call(`t${index}`, "x".repeat(300)), result(`t${index}`, "y".repeat(600)));
+    }
+    messages.push(user("final question please"));
+    const rendered = renderTranscriptDetailed(asPrompt(messages), {
+      maxTotalChars: 900,
+      maxToolResultChars: 400,
+    });
+
+    expect(rendered.level).toBe(3);
+    expect(rendered.text).toContain(
+      "of tool calls and results omitted; the full transcript is still in this session.",
+    );
+    expect(rendered.text).not.toContain("re-run the tool");
   });
 
   test("the seam and level hold one turn apart when the margin is not crossed", () => {

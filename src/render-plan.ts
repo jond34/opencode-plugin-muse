@@ -163,25 +163,37 @@ export function clip(text: string, limit: number): UnitRender {
  * The marker is self-describing and sits at the position of the loss: a
  * partial block gets it before the retained text, because a trailing
  * `[partial]` is the form readers and models skip. It says how much went and
- * what to do to get it back. It does not name a forbidden behaviour: a
+ * where the copy still lives. It does not name a forbidden behaviour: a
  * prohibition primes the behaviour (Q11, R3).
+ *
+ * It also does not promise a recovery the reader cannot perform. "Re-run the
+ * tool" was false for a gap — re-running restores neither the dropped user
+ * turns nor the dropped assistant text, and a tool call can have side effects.
+ * A false recovery path turns "I cannot see this" into "I chose not to fetch
+ * it", which invites loops (P-8, research-v7/26). The session is the true
+ * recovery path, so the marker names it and nothing more.
  */
 export function marker(omitted: number, where: "block" | "gap"): string {
-  const place = where === "block" ? " from the end of this block" : " here";
-  return `[truncated: ${omitted} chars omitted${place}; re-run the tool to recover them.]`;
+  const place = where === "block" ? " omitted from the end of this block" : " of earlier turns omitted";
+  return `[truncated: ${omitted} chars${place}; the full transcript is still in this session.]`;
 }
 
 /** A marker for a whole span of tool evidence removed at level 3. */
 export function rangeMarker(omitted: number): string {
-  return `[truncated: ${omitted} chars of tool calls and results omitted here; re-run the tool to recover them.]`;
+  return `[truncated: ${omitted} chars of tool calls and results omitted; the full transcript is still in this session.]`;
 }
 
 /**
  * The shortest marker the contract treats as disclosure (Q5). At or above it a
  * prefix of `[truncated` is emitted; below it the renderer emits nothing rather
  * than a bare `[`, and the loss is reported through `budgetUnachievable`.
+ *
+ * A floor of 10 emits the whole word `[truncated`. A floor of 9 emits
+ * `[truncate`, which is not a fragment of the same word but the imperative —
+ * design systems (Primer, Maersk, PatternFly) all say status text must not
+ * split words (research-v5/15).
  */
-export const MARKER_FLOOR = 9;
+export const MARKER_FLOOR = 10;
 
 /**
  * A marker that fits a cap smaller than the full sentence. A cap below the
@@ -191,7 +203,10 @@ export const MARKER_FLOOR = 9;
 export function fittedMarker(omitted: number, where: "block" | "gap", maxChars: number): string {
   const full = marker(omitted, where);
   if (full.length <= maxChars) return full;
-  const short = `[truncated: ${omitted} chars omitted]`;
+  const short =
+    where === "block"
+      ? `[truncated: ${omitted} chars omitted from the end of this block]`
+      : `[truncated: ${omitted} chars of earlier turns omitted]`;
   if (short.length <= maxChars) return short;
   const compact = "[truncated]";
   if (compact.length <= maxChars) return compact;
