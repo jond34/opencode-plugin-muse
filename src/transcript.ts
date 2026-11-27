@@ -256,16 +256,26 @@ function noteUnit(text: string): PlanUnit {
   };
 }
 
-function toolCallUnit(id: string, name: string, body: string): PlanUnit {
+function toolCallUnit(id: string, name: string, body: string, missing = false): PlanUnit {
+  const open = `<tool_call id="${escapeAttribute(id)}" name="${escapeAttribute(name)}"`;
   return {
     kind: "tool-call",
     bodyChars: body.length,
     tool: true,
     read(limit) {
+      if (missing) {
+        // An interrupted turn leaves a call with no result. Rendering the input
+        // alone would read as a completed call whose output was lost; the
+        // status and the sentence say which side is absent.
+        return {
+          text: `${open} status="unknown">\n(no result was recorded for this call)\n</tool_call>`,
+          omitted: 0,
+        };
+      }
       const clipped = clip(body, limit);
       const lead = clipped.omitted > 0 ? `${marker(clipped.omitted, "block")}\n` : "";
       return {
-        text: `<tool_call id="${escapeAttribute(id)}" name="${escapeAttribute(name)}">${lead}${neutralizeEnvelope(clipped.text)}</tool_call>`,
+        text: `${open}>${lead}${neutralizeEnvelope(clipped.text)}</tool_call>`,
         omitted: clipped.omitted,
       };
     },
@@ -320,6 +330,16 @@ function buildTurns(
   let headTurn = -1;
   const seenCalls = new Map<string, string>();
   const seenResults = new Map<string, string>();
+  /** Calls as rendered, so an unanswered one can be turned into a stub. */
+  const callUnits: Array<{
+    id: string;
+    name: string;
+    body: string;
+    bucket: PlanUnit[];
+    unit: PlanUnit;
+  }> = [];
+  /** Ids of results as rendered, after alias resolution. */
+  const resultIds = new Set<string>();
 
   const flush = (): void => {
     if (units.length === 0) return;
@@ -363,6 +383,7 @@ function buildTurns(
       }
     }
     units.push(toolResultUnit(id, name, status, raw));
+    resultIds.add(id);
   };
 
   for (const message of prompt) {
@@ -408,13 +429,24 @@ function buildTurns(
             seenCalls.set(rawId, inputText);
           }
         }
-        units.push(toolCallUnit(id, name, inputText));
+        const unit = toolCallUnit(id, name, inputText);
+        callUnits.push({ id, name, body: inputText, bucket: units, unit });
+        units.push(unit);
         continue;
       }
       if (part.type === "tool-result") pushResult(part);
     }
   }
   flush();
+  // A call whose result never arrives is an interrupted turn. It keeps its id
+  // and name, and says that the other half is missing instead of looking like a
+  // completed call whose output was dropped.
+  for (const call of callUnits) {
+    if (resultIds.has(call.id)) continue;
+    const index = call.bucket.indexOf(call.unit);
+    if (index < 0) continue;
+    call.bucket[index] = toolCallUnit(call.id, call.name, call.body, true);
+  }
   return { turns, headTurn: headTurn < 0 ? 0 : headTurn };
 }
 

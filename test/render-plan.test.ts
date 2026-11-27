@@ -248,3 +248,33 @@ describe("T1: the render honours the cap and discloses exactly what it omits", (
     );
   });
 });
+
+describe("T2: a call and its result are one unit", () => {
+  const ids = (text: string, tag: string): string[] =>
+    [...text.matchAll(new RegExp(`<${tag} id="([^"]+)"`, "g"))].map((match) => match[1]!);
+
+  test("no result appears without its call, and no paired call loses its result", () => {
+    fc.assert(
+      fc.property(randomPrompt, fc.integer({ min: 0, max: 2_000 }), (prompt, cap) => {
+        const rendered = renderTranscriptDetailed(prompt, {
+          maxTotalChars: cap,
+          maxToolResultChars: 150,
+        });
+        const calls = new Set(ids(rendered.text, "tool_call"));
+        const results = new Set(ids(rendered.text, "tool_result"));
+        for (const id of results) expect(calls.has(id)).toBe(true);
+        // Every generated call has a result, so an unpaired call is a bug.
+        expect([...calls].filter((id) => !results.has(id))).toEqual([]);
+      }),
+      { numRuns: 200 },
+    );
+  });
+
+  test("an interrupted call keeps its identity and says the result is missing", () => {
+    const prompt = asPrompt([user("go"), call("t0"), assistant("waiting for the tool")]);
+    const rendered = renderTranscriptDetailed(prompt, { maxTotalChars: 5_000 });
+    expect(rendered.text).toContain('<tool_call id="t0" name="lookup" status="unknown">');
+    expect(rendered.text).toContain("(no result was recorded for this call)");
+    expect(rendered.text).not.toContain("<tool_result");
+  });
+});
