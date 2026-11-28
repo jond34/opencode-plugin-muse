@@ -224,18 +224,18 @@ describe("T1: the plan keeps the newest turn and discloses every loss", () => {
 
   test("the gap marker counts the earlier turns it stands for", () => {
     expect(marker(900, "gap", 1)).toBe(
-      "[truncated: 900 chars in 1 earlier turn omitted; the full transcript is still in this session.]",
+      "[truncated: 900 chars in 1 earlier turn omitted; that text is not in this context.]",
     );
     expect(marker(900, "gap", 6)).toBe(
-      "[truncated: 900 chars in 6 earlier turns omitted; the full transcript is still in this session.]",
+      "[truncated: 900 chars in 6 earlier turns omitted; that text is not in this context.]",
     );
     // Without turn bookkeeping the chars-only form is still truthful.
     expect(marker(900, "gap")).toBe(
-      "[truncated: 900 chars of earlier turns omitted; the full transcript is still in this session.]",
+      "[truncated: 900 chars of earlier turns omitted; that text is not in this context.]",
     );
     // A partial block is not a gap; it never gains a turn count.
     expect(marker(900, "block", 6)).toBe(
-      "[truncated: 900 chars omitted from the end of this block; the full transcript is still in this session.]",
+      "[truncated: 900 chars omitted from the end of this block; that text is not in this context.]",
     );
   });
 
@@ -251,7 +251,7 @@ describe("T1: the plan keeps the newest turn and discloses every loss", () => {
       .split("\n")
       .find((line) => /in \d+ earlier turns? omitted/.test(line));
     expect(gap).toBeDefined();
-    expect(gap).toContain("the full transcript is still in this session.");
+    expect(gap).toContain("that text is not in this context.");
     // P-13: the count is a denominator, so the reader can tell whether one
     // turn or a whole span is missing. It is not a behaviour claim.
     expect(gap).toMatch(/in [1-9]\d* earlier turns omitted/);
@@ -275,7 +275,7 @@ describe("T1: the plan keeps the newest turn and discloses every loss", () => {
 
     expect(rendered.level).toBe(3);
     expect(rendered.text).toContain(
-      "of tool calls and results omitted; the full transcript is still in this session.",
+      "of tool calls and results omitted; that text is not in this context.",
     );
     expect(rendered.text).not.toContain("re-run the tool");
   });
@@ -584,5 +584,70 @@ describe("L4b: truncated means loss, and the ledger names the turns that lost by
     expect(ledger[0]!.action).toBe("clipped");
     expect(ledger[0]!.chars).toBe(rendered.omittedBodyChars);
     expect(rendered.truncated).toBe(true);
+  });
+});
+
+/**
+ * L6: the marker states the loss; it does not promise the bytes are still
+ * available. After compaction the session holds a summary, so "the full
+ * transcript is still in this session" was false in exactly the case the
+ * marker appears — and an invitation to fetch what no longer exists.
+ */
+describe("L6: a marker does not claim the dropped text is still available", () => {
+  const FORBIDDEN = /still in this session|in this session/i;
+
+  test("every marker shape and every cap stops at the loss", () => {
+    const turns: Array<[string, string]> = [];
+    for (let index = 0; index < 6; index += 1) turns.push([`turn-${index}`, "y".repeat(300)]);
+    const shapes: Array<[string, unknown[]]> = [
+      ["text", conversation(turns, "the newest question")],
+      [
+        "tools",
+        asPrompt([
+          user("q0"),
+          call("t0"),
+          result("t0", "r".repeat(900)),
+          user("q1"),
+          call("t1"),
+          result("t1", "s".repeat(900)),
+          user("newest question"),
+        ]),
+      ],
+    ];
+    let sawMarker = false;
+    for (const [, messages] of shapes) {
+      for (let cap = 0; cap <= 2_000; cap += 50) {
+        const rendered = renderTranscriptDetailed(messages as never, {
+          maxTotalChars: cap,
+          maxToolResultChars: 200,
+        });
+        expect(rendered.text).not.toMatch(FORBIDDEN);
+        if (rendered.markers > 0) {
+          sawMarker = true;
+          // A starved cap fits `[truncated]` and no more; when the marker has
+          // room to explain itself, it explains the loss and stops there.
+          if (rendered.text.includes("omitted")) {
+            expect(rendered.text).toContain("not in this context");
+          }
+        }
+      }
+    }
+    // The sweep has to have produced markers, or it proves nothing.
+    expect(sawMarker).toBe(true);
+  });
+
+  test("the harness note does not contradict the markers it introduces", () => {
+    // The note is emitted at level ≤ 2, so the cap has to be loose enough to
+    // keep the tool call while a body is still clipped. At this cap the render
+    // carries both the note and a block marker.
+    const prompt = asPrompt([user("q"), call("t0"), result("t0", "r".repeat(400))]);
+    const rendered = renderTranscriptDetailed(prompt, {
+      maxTotalChars: 700,
+      maxToolResultChars: 100,
+    });
+    expect(rendered.markers).toBeGreaterThan(0);
+    expect(rendered.text).toContain("[harness note]");
+    expect(rendered.text).toContain("omitted for size and is not in this context");
+    expect(rendered.text).not.toMatch(FORBIDDEN);
   });
 });

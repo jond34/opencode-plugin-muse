@@ -222,29 +222,34 @@ export function clip(text: string, limit: number): Clip {
 /**
  * The marker is self-describing and sits at the position of the loss: a
  * partial block gets it before the retained text, because a trailing
- * `[partial]` is the form readers and models skip. It says how much went and
- * where the copy still lives. It does not name a forbidden behaviour: a
- * prohibition primes the behaviour (Q11, R3).
+ * `[partial]` is the form readers and models skip. It says how much went. It
+ * does not name a forbidden behaviour: a prohibition primes the behaviour
+ * (Q11, R3).
  *
  * It also does not promise a recovery the reader cannot perform. "Re-run the
  * tool" was false for a gap — re-running restores neither the dropped user
  * turns nor the dropped assistant text, and a tool call can have side effects.
  * A false recovery path turns "I cannot see this" into "I chose not to fetch
- * it", which invites loops (P-8, research-v7/26). The session is the true
- * recovery path, so the marker names it and nothing more.
+ * it", which invites loops (P-8, research-v7/26).
+ *
+ * It used to say the full transcript was "still in this session". After
+ * compaction that is false: the session keeps a summary, not the bytes, and a
+ * model told the text is available has been invited to ask for what no longer
+ * exists. The marker now states the loss and stops (L6). It names no holder,
+ * because naming one it cannot verify is the same claim in a softer voice.
  */
 export function marker(omitted: number, where: "block" | "gap", turns?: number): string {
   if (where === "gap" && turns !== undefined && turns > 0) {
     const noun = turns === 1 ? "earlier turn" : "earlier turns";
-    return `[truncated: ${omitted} chars in ${turns} ${noun} omitted; the full transcript is still in this session.]`;
+    return `[truncated: ${omitted} chars in ${turns} ${noun} omitted; that text is not in this context.]`;
   }
   const place = where === "block" ? " omitted from the end of this block" : " of earlier turns omitted";
-  return `[truncated: ${omitted} chars${place}; the full transcript is still in this session.]`;
+  return `[truncated: ${omitted} chars${place}; that text is not in this context.]`;
 }
 
 /** A marker for a whole span of tool evidence removed at level 3. */
 export function rangeMarker(omitted: number): string {
-  return `[truncated: ${omitted} chars of tool calls and results omitted; the full transcript is still in this session.]`;
+  return `[truncated: ${omitted} chars of tool calls and results omitted; that text is not in this context.]`;
 }
 
 /**
