@@ -1,21 +1,37 @@
 /**
  * E-D17: the package's `./tui` part is the only surface that can show the
- * allowance warning, because the server half cannot publish a toast.
+ * allowance warning, because the server half cannot publish a toast. The same
+ * part delivers the context-integrity toast written beside the notice (P-49).
  *
- * These tests use a stand-in for the TUI context: `showAllowanceNotice` takes
- * the smallest surface it needs, so the wiring is tested without a terminal.
+ * These tests use a stand-in for the TUI context: `showAllowanceNotice` and
+ * `showContextNotice` take the smallest surface they need, so the wiring is
+ * tested without a terminal.
  */
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   allowanceNoticePath,
   clearAllowanceNotice,
   readAllowanceNotice,
   writeAllowanceNotice,
 } from "../src/allowance.js";
-import { plugin, showAllowanceNotice, TUI_PLUGIN_ID, type ToastSurface } from "../src/tui.js";
+import {
+  contextNoticePath,
+  contextToastNoticePath,
+  readContextNotice,
+  readContextToastNotice,
+  writeContextNotice,
+  type ContextNotice,
+} from "../src/context-notice.js";
+import {
+  plugin,
+  showAllowanceNotice,
+  showContextNotice,
+  TUI_PLUGIN_ID,
+  type ToastSurface,
+} from "../src/tui.js";
 
 const NOTICE = {
   atMs: 1_700_000_000_000,
@@ -30,8 +46,21 @@ async function stateEnv(): Promise<NodeJS.ProcessEnv> {
   return { XDG_STATE_HOME: root };
 }
 
-function surface(): { context: ToastSurface; shown: Array<{ message: string }> } {
-  const shown: Array<{ message: string }> = [];
+function surface(): {
+  context: ToastSurface;
+  shown: Array<{
+    title?: string;
+    message: string;
+    variant?: "info" | "success" | "warning" | "error";
+    duration?: number;
+  }>;
+} {
+  const shown: Array<{
+    title?: string;
+    message: string;
+    variant?: "info" | "success" | "warning" | "error";
+    duration?: number;
+  }> = [];
   return {
     shown,
     context: {
@@ -119,6 +148,163 @@ describe("the allowance notice", () => {
       const cleanup = await plugin.setup(context as Parameters<typeof plugin.setup>[0]);
       expect(shown).toHaveLength(1);
       expect(typeof cleanup).toBe("function");
+      cleanup?.();
+    } finally {
+      if (previous === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = previous;
+    }
+  });
+});
+
+const CONTEXT_NOTICE = (overrides: Partial<ContextNotice> = {}): ContextNotice => ({
+  atMs: 1_700_000_000_000,
+  sessionID: "oc-session",
+  level: 2,
+  markers: 1,
+  turnsOmitted: 3,
+  omittedBodyChars: 1_200,
+  charsOmitted: 450,
+  blocksDropped: 0,
+  budgetUnachievable: true,
+  auditOk: true,
+  actions: [{ turn: "12:ab12cd", action: "clipped", chars: 450 }],
+  ...overrides,
+});
+
+const CAP_MESSAGE =
+  "The context cap could not be met: 450 chars omitted across 3 turns. " +
+  "The session ledger keeps the full record.";
+
+describe("the context toast (P-49: unachievable loss only)", () => {
+  test("an unachievable notice shows once and clears the slot", async () => {
+    const env = await stateEnv();
+    writeContextNotice(CONTEXT_NOTICE(), env);
+    const { context, shown } = surface();
+
+    expect(showContextNotice(context, env)).toBe(true);
+    expect(shown).toHaveLength(1);
+    expect(shown[0]).toMatchObject({
+      title: "Muse context",
+      message: CAP_MESSAGE,
+      variant: "warning",
+      duration: 8_000,
+    });
+    expect(readContextToastNotice(env)).toBeNull();
+
+    // The second poll finds nothing: the person has already read it.
+    expect(showContextNotice(context, env)).toBe(false);
+    expect(shown).toHaveLength(1);
+  });
+
+  test("an achievable notice never shows and leaves the persistent file", async () => {
+    const env = await stateEnv();
+    const written = CONTEXT_NOTICE({ budgetUnachievable: false });
+    writeContextNotice(written, env);
+    const { context, shown } = surface();
+
+    expect(showContextNotice(context, env)).toBe(false);
+    expect(shown).toHaveLength(0);
+    expect(readContextToastNotice(env)).toBeNull();
+    // Ordinary loss is still disclosed, just not toasted.
+    expect(readContextNotice(env)).toEqual(written);
+  });
+
+  test("the persistent notice survives the toast", async () => {
+    const env = await stateEnv();
+    const written = CONTEXT_NOTICE();
+    writeContextNotice(written, env);
+    const { context } = surface();
+
+    expect(showContextNotice(context, env)).toBe(true);
+    // The toast is a delivery slot, not the record.
+    expect(readContextNotice(env)).toEqual(written);
+    expect((await stat(contextNoticePath(env))).isFile()).toBe(true);
+    expect(readContextToastNotice(env)).toBeNull();
+  });
+
+  test("the pending slot carries only the disclosed fields and is private", async () => {
+    const env = await stateEnv();
+    const written = CONTEXT_NOTICE();
+    writeContextNotice(written, env);
+    const path = contextToastNoticePath(env);
+
+    const parsed = JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
+    expect(parsed).toEqual({
+      version: 1,
+      atMs: written.atMs,
+      sessionID: written.sessionID,
+      turnsOmitted: written.turnsOmitted,
+      charsOmitted: written.charsOmitted,
+      omittedBodyChars: written.omittedBodyChars,
+      level: written.level,
+    });
+    const info = await stat(path);
+    expect(info.mode & 0o077).toBe(0);
+  });
+
+  test("a throwing toast leaves the slot for the next poll", async () => {
+    const env = await stateEnv();
+    writeContextNotice(CONTEXT_NOTICE(), env);
+    const failing: ToastSurface = {
+      ui: {
+        toast: {
+          show: () => {
+            throw new Error("no ui");
+          },
+        },
+      },
+    };
+
+    expect(showContextNotice(failing, env)).toBe(false);
+    expect(readContextToastNotice(env)).not.toBeNull();
+    // The retry succeeds and only then removes the slot.
+    const { context, shown } = surface();
+    expect(showContextNotice(context, env)).toBe(true);
+    expect(shown).toHaveLength(1);
+    expect(readContextToastNotice(env)).toBeNull();
+  });
+
+  test("a malformed pending slot is ignored without a throw", async () => {
+    const env = await stateEnv();
+    const path = contextToastNoticePath(env);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, "{ this is not json", "utf8");
+    const { context, shown } = surface();
+
+    expect(readContextToastNotice(env)).toBeNull();
+    expect(showContextNotice(context, env)).toBe(false);
+    expect(shown).toHaveLength(0);
+  });
+
+  test("two different notices each show", async () => {
+    const env = await stateEnv();
+    const { context, shown } = surface();
+
+    writeContextNotice(CONTEXT_NOTICE({ atMs: 1, charsOmitted: 450 }), env);
+    expect(showContextNotice(context, env)).toBe(true);
+    writeContextNotice(
+      CONTEXT_NOTICE({ atMs: 2, charsOmitted: 900, turnsOmitted: 1 }),
+      env,
+    );
+    expect(showContextNotice(context, env)).toBe(true);
+
+    expect(shown.map((toast) => toast.message)).toEqual([
+      CAP_MESSAGE,
+      "The context cap could not be met: 900 chars omitted across 1 turns. " +
+        "The session ledger keeps the full record.",
+    ]);
+  });
+
+  test("setup shows a pending context toast", async () => {
+    const env = await stateEnv();
+    writeContextNotice(CONTEXT_NOTICE(), env);
+    const { context, shown } = surface();
+    const previous = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = env.XDG_STATE_HOME;
+    try {
+      const cleanup = await plugin.setup(context as Parameters<typeof plugin.setup>[0]);
+      expect(shown).toHaveLength(1);
+      expect(shown[0]?.title).toBe("Muse context");
       cleanup?.();
     } finally {
       if (previous === undefined) delete process.env.XDG_STATE_HOME;

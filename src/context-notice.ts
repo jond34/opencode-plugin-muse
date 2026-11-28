@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Action, Level } from "./render-plan.js";
 import { stateDirectory } from "./usage-ledger.js";
@@ -36,12 +36,59 @@ export function contextNoticePath(env: NodeJS.ProcessEnv = process.env): string 
   return join(stateDirectory(env), "context-notice.json");
 }
 
+/** `$XDG_STATE_HOME/opencode-muse/context-notice.toast.json`, beside the notice. */
+export function contextToastNoticePath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(stateDirectory(env), "context-notice.toast.json");
+}
+
+/**
+ * The pending toast, a narrower copy of the notice the TUI part shows once.
+ *
+ * It carries only what the toast says, never actions or the audit verdict: the
+ * persistent notice is the record, this file is only a delivery slot.
+ */
+export interface ContextToastNotice {
+  readonly atMs: number;
+  readonly sessionID: string;
+  readonly turnsOmitted: number;
+  readonly charsOmitted: number;
+  readonly omittedBodyChars: number;
+  readonly level: Level;
+}
+
+/**
+ * Write the pending toast. Best-effort: a failed toast must never fail the turn
+ * it describes. Reuses the notice channel's shape — `mkdir 0700`, a temp file
+ * written `0600`, then `rename`.
+ */
+export function writeContextToastNotice(
+  notice: ContextToastNotice,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  const path = contextToastNoticePath(env);
+  try {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    const temporary = `${path}.${process.pid}.tmp`;
+    writeFileSync(temporary, `${JSON.stringify({ version: 1, ...notice }, null, 2)}\n`, {
+      mode: 0o600,
+    });
+    renameSync(temporary, path);
+  } catch {
+    // The persistent notice and the turn row still carry the same counts.
+  }
+}
+
 /**
  * Write the notice. Best-effort: a read-only state directory is not an error,
  * and a failed notice must never fail the turn it describes.
  *
  * Reuses the allowance channel's shape — `mkdir 0700`, a temp file written
  * `0600`, then `rename` — so a reader never sees a half-written file.
+ *
+ * Only a loss the cap could not avoid also leaves a pending toast (P-49). The
+ * toast is overwritten by the next unachievable loss: it is a delivery slot for
+ * the newest loss, not a queue, because two toasts for one starvation would be
+ * noise, not evidence.
  */
 export function writeContextNotice(
   notice: ContextNotice,
@@ -57,6 +104,21 @@ export function writeContextNotice(
     renameSync(temporary, path);
   } catch {
     // The turn row still carries the same fields; this channel is the extra.
+  }
+  // An achievable loss is still disclosed in the persistent notice, but it is
+  // not a surprise: the cap did its job. P-49 says toast only the unachievable.
+  if (notice.budgetUnachievable) {
+    writeContextToastNotice(
+      {
+        atMs: notice.atMs,
+        sessionID: notice.sessionID,
+        turnsOmitted: notice.turnsOmitted,
+        charsOmitted: notice.charsOmitted,
+        omittedBodyChars: notice.omittedBodyChars,
+        level: notice.level,
+      },
+      env,
+    );
   }
 }
 
@@ -119,4 +181,46 @@ export function readContextNotice(
     auditOk: parsed.auditOk,
     actions,
   };
+}
+
+/**
+ * The pending toast, or `null` when there is none or it cannot be read.
+ *
+ * A malformed slot is ignored: it is a delivery hint, and a corrupt hint must
+ * never stop the TUI from polling or the next turn from running.
+ */
+export function readContextToastNotice(
+  env: NodeJS.ProcessEnv = process.env,
+): ContextToastNotice | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(contextToastNoticePath(env), "utf8"));
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed)) return null;
+  const { atMs, sessionID, turnsOmitted, charsOmitted, omittedBodyChars, level } = parsed;
+  if (
+    typeof atMs !== "number" ||
+    typeof sessionID !== "string" ||
+    typeof turnsOmitted !== "number" ||
+    typeof charsOmitted !== "number" ||
+    typeof omittedBodyChars !== "number" ||
+    (level !== 0 && level !== 1 && level !== 2 && level !== 3 && level !== 4)
+  ) {
+    return null;
+  }
+  return { atMs, sessionID, turnsOmitted, charsOmitted, omittedBodyChars, level };
+}
+
+/**
+ * Remove only the pending toast. The persistent `context-notice.json` is the
+ * record and must outlive the toast; this function never touches it.
+ */
+export function clearContextToastNotice(env: NodeJS.ProcessEnv = process.env): void {
+  try {
+    unlinkSync(contextToastNoticePath(env));
+  } catch {
+    // Already gone, or never written.
+  }
 }
