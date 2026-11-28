@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { HarnessEvent } from "../src/contract/index.js";
 import { MuseHarnessAdapter } from "../src/adapter.js";
 import { contextNoticePath, readContextNotice } from "../src/context-notice.js";
-import { fingerprintCompactionOutput, fingerprintTranscript } from "../src/fingerprint.js";
+import { fingerprintCompactionOutput, fingerprintTranscript, sha256 } from "../src/fingerprint.js";
 import type { MuseNotification } from "../src/host.js";
 import { Journal, OUTCOME_UNKNOWN_TEXT, type JournalBackend } from "../src/journal.js";
 import { HEADERS, MuseLanguageModel, toToolResult, type TranscriptRenderer } from "../src/language-model.js";
@@ -2230,6 +2230,32 @@ describe("ledger rows", () => {
     throw new Error(`no ledger row appeared in ${directory}`);
   }
 
+  /** The usage rows of one run, in step order; the append is fire-and-forget. */
+  async function usageRows(
+    directory: string,
+    count: number,
+  ): Promise<Array<Record<string, unknown>>> {
+    const file = join(
+      directory,
+      "opencode-muse",
+      `usage-${new Date().toISOString().slice(0, 10)}.jsonl`,
+    );
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      try {
+        const rows = (await readFile(file, "utf8"))
+          .split("\n")
+          .filter((line) => line.trim())
+          .map((line) => JSON.parse(line) as Record<string, unknown>)
+          .filter((row) => typeof row.truncated === "boolean");
+        if (rows.length >= count) return rows;
+      } catch {
+        // Not written yet.
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(`fewer than ${count} ledger rows appeared in ${directory}`);
+  }
+
   /** A temp ledger directory, since the row under test is a real write. */
   async function withLedgerDirectory(
     body: (directory: string) => Promise<void>,
@@ -2381,6 +2407,167 @@ describe("ledger rows", () => {
     expect(delta.renderedChars as number).toBeLessThan(whole.renderedChars as number);
     // The identity is still the whole prompt, so the two routes agree.
     expect(delta.seedHash).toBe(whole.seedHash);
+  });
+
+  /**
+   * Two steps through the real model and ledger, with only `systems` varying.
+   *
+   * Step two appends a turn, so the structural chain reconciles as "same" and
+   * the step ships a delta, while the seed identity still hashes the whole
+   * prompt. Returns both ledger rows and the prompts for structural checks.
+   */
+  async function runSystemSteps(systems: readonly string[]): Promise<{
+    rows: Array<Record<string, unknown>>;
+    prompts: LanguageModelV3Prompt[];
+  }> {
+    const system = systems.map((text) => ({ role: "system" as const, content: text }));
+    const prompts = [
+      [...system, { role: "user" as const, content: [{ type: "text" as const, text: "hello" }] }],
+      [
+        ...system,
+        { role: "user" as const, content: [{ type: "text" as const, text: "hello" }] },
+        { role: "assistant" as const, content: [{ type: "text" as const, text: "ok" }] },
+        { role: "user" as const, content: [{ type: "text" as const, text: "continue" }] },
+      ],
+    ] as unknown as LanguageModelV3Prompt[];
+
+    let rows: Array<Record<string, unknown>> | undefined;
+    await withLedgerDirectory(async (directory) => {
+      const { host } = fakeHost({ "turn/start": { turnId: "native-turn" } });
+      const session = MuseHarnessSession.fromNativeSession(
+        host,
+        { sessionId: "oc", cwd: "/tmp" },
+        "native",
+      );
+      const adapter = {
+        listModels: async () => [],
+        openSession: async () => session,
+      } as unknown as MuseHarnessAdapter;
+      const registry = new MuseSessionRegistry(adapter);
+      const model = new MuseLanguageModel("muse-spark-1.3", {}, registry, "muse");
+      const streams: Array<Awaited<ReturnType<typeof model.doStream>>> = [];
+      try {
+        for (const [index, prompt] of prompts.entries()) {
+          streams.push(
+            await model.doStream({
+              prompt,
+              tools: [BRIDGE_TOOL],
+              headers: {
+                [HEADERS.kind]: "primary",
+                [HEADERS.session]: "oc",
+                [HEADERS.directory]: "/tmp",
+              },
+            } as unknown as LanguageModelV3CallOptions),
+          );
+          const native = registry.peek("oc")?.muse as MuseHarnessSession | undefined;
+          native?.handleNotification({
+            method: "turn/started",
+            params: { turnId: "native-turn", sessionId: "native" },
+          } as never);
+          say(native!, `m${index + 1}`, "ok", "ok");
+          finishTurn(native!, { inputTokens: 10, outputTokens: 5 });
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        rows = await usageRows(directory, 2);
+      } finally {
+        await registry.closeAll();
+        for (const stream of streams) await stream.stream.cancel().catch(() => {});
+      }
+    });
+    if (rows === undefined) throw new Error("no ledger rows");
+    return { rows, prompts };
+  }
+
+  /**
+   * B7: changed system text must move the seed identity while the structural
+   * chain stays equal.
+   *
+   * `fingerprintTranscript` excludes system messages by design: system text is
+   * rebuilt every step and is not a turn divergence. The compensation is the
+   * seed identity, which folds `sha256(system)` in through `seedSettings.system`
+   * and records it as the row's `systemHash`. The two runs below differ only in
+   * system text, so every chain entry and the shipped delta body are identical;
+   * only the identity, the system hash, and the honest `seedChanged` flag may
+   * move. Reading the wrong system content field fails the `systemHash`
+   * assertion. Dropping `settings.system` alone does not fail this test: on
+   * the current renderer the whole-prompt render already carries the system
+   * text, so that fold is redundant here even though the ledger field is not.
+   */
+  test("B7: changed system text keeps the chain, moves the seed identity, and is reported", async () => {
+    const terse = await runSystemSteps(["You are terse."]);
+    const brisk = await runSystemSteps(["You are brisk."]);
+    const terseAgain = await runSystemSteps(["You are terse."]);
+
+    // System text is not a turn: the chain is the same, entry for entry.
+    expect(fingerprintTranscript(terse.prompts[1]!)).toEqual(
+      fingerprintTranscript(brisk.prompts[1]!),
+    );
+    expect(fingerprintTranscript(terse.prompts[1]!)).toEqual(
+      fingerprintTranscript(
+        (terse.prompts[1]! as Array<{ role: string }>).filter(
+          (message) => message.role !== "system",
+        ) as unknown as LanguageModelV3Prompt,
+      ),
+    );
+    // The full-seed render does change, so the identity has something to see.
+    expect(renderTranscriptDetailed(terse.prompts[1]!).text).not.toBe(
+      renderTranscriptDetailed(brisk.prompts[1]!).text,
+    );
+
+    // Step two reconciles as "same" (delta), yet the ledger reports the churn
+    // instead of claiming identical content.
+    expect(terse.rows[1]).toMatchObject({
+      seed: "delta",
+      seedReason: "same",
+      seedChanged: true,
+      seedBasis: "hash",
+      systemHash: sha256("You are terse."),
+    });
+    expect(terse.rows[0]!.systemHash).toBe(sha256("You are terse."));
+    // The delta body is the same turn bytes in both runs; only the whole-prompt
+    // identity differs.
+    expect(terse.rows[1]!.renderedChars).toBe(brisk.rows[1]!.renderedChars);
+    expect(terse.rows[1]!.seedBodyChars).toBe(brisk.rows[1]!.seedBodyChars);
+    // Same system text -> same identity, across independent runs.
+    expect(terse.rows[1]!.seedHash).toBe(terseAgain.rows[1]!.seedHash);
+    // One changed system word -> the identity must move.
+    expect(terse.rows[1]!.seedHash).not.toBe(brisk.rows[1]!.seedHash);
+    expect(brisk.rows[1]!.systemHash).toBe(sha256("You are brisk."));
+  });
+
+  /**
+   * B8: reordered system messages must move the identity the same way.
+   *
+   * The chain is order-insensitive to system messages because it drops them;
+   * the render and the seed identity are not. Swapping two directives changes
+   * the joined system text, so `systemHash` and `seedHash` must change while
+   * the delta and the reconciliation verdict stay put.
+   */
+  test("B8: reordered system messages keep the chain, move the seed identity, and are reported", async () => {
+    const direct = await runSystemSteps(["first directive", "second directive"]);
+    const swapped = await runSystemSteps(["second directive", "first directive"]);
+    const directAgain = await runSystemSteps(["first directive", "second directive"]);
+
+    expect(fingerprintTranscript(direct.prompts[1]!)).toEqual(
+      fingerprintTranscript(swapped.prompts[1]!),
+    );
+    expect(renderTranscriptDetailed(direct.prompts[1]!).text).not.toBe(
+      renderTranscriptDetailed(swapped.prompts[1]!).text,
+    );
+
+    expect(direct.rows[1]).toMatchObject({
+      seed: "delta",
+      seedReason: "same",
+      seedChanged: true,
+      seedBasis: "hash",
+      systemHash: sha256("first directive\n\nsecond directive"),
+    });
+    expect(swapped.rows[1]!.systemHash).toBe(sha256("second directive\n\nfirst directive"));
+    expect(direct.rows[1]!.renderedChars).toBe(swapped.rows[1]!.renderedChars);
+    expect(direct.rows[1]!.seedBodyChars).toBe(swapped.rows[1]!.seedBodyChars);
+    // Same order -> same identity; reversed order -> a different one.
+    expect(direct.rows[1]!.seedHash).toBe(directAgain.rows[1]!.seedHash);
+    expect(direct.rows[1]!.seedHash).not.toBe(swapped.rows[1]!.seedHash);
   });
 
   test("a written row carries the admission wait and the tail fill", async () => {
