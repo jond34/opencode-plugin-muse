@@ -1,10 +1,22 @@
 import { describe, expect, test } from "bun:test";
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import { spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { connect } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { MuseHarnessAdapter } from "../src/adapter.js";
 import type { HarnessEvent } from "../src/contract/index.js";
 import { MuseHost, type MuseNotification, type NotificationSink } from "../src/host.js";
-import { Journal, argsHash, parseJournalText, type JournalBackend } from "../src/journal.js";
+import {
+  FileJournalBackend,
+  Journal,
+  argsHash,
+  journalPath,
+  parseJournalText,
+  type JournalBackend,
+  type JournalRead,
+} from "../src/journal.js";
 import { MuseHarnessSession, type SessionHost } from "../src/session.js";
 import {
   LiveSession,
@@ -677,5 +689,585 @@ describe("the tool-call durability journal", () => {
     } finally {
       await live.close();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T13: crash and restart across a real process boundary.
+//
+// The child fixture refuses to run without MUSE_FAILPOINTS_ALLOW=1, announces
+// one named boundary, and is SIGKILLed by this process. A second, fresh process
+// runs the real `MuseLanguageModel.doStream` recovery path on the same isolated
+// journal directory. The executor is a mock row counter, never a real tool.
+// ---------------------------------------------------------------------------
+
+const T13_FIXTURE = join(import.meta.dir, "fixtures", "t13-crash-child.ts");
+const T13_TIMEOUT_MS = 10_000;
+
+interface T13Run {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+  ready: Record<string, unknown> | null;
+  result: Record<string, unknown> | null;
+  timedOut: boolean;
+}
+
+function spawnT13(options: {
+  mode: string;
+  session: string;
+  dir: string;
+  killOnReady?: boolean;
+  boundary?: string;
+  prompt?: unknown;
+  writer?: string;
+  count?: number;
+}): Promise<T13Run> {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    MUSE_FAILPOINTS_ALLOW: "1",
+    MUSE_T13_MODE: options.mode,
+    MUSE_T13_SESSION: options.session,
+    XDG_STATE_HOME: options.dir,
+    MUSE_T13_EFFECTS: join(options.dir, "effects.jsonl"),
+    ...(options.boundary === undefined ? {} : { MUSE_T13_BOUNDARY: options.boundary }),
+    ...(options.prompt === undefined ? {} : { MUSE_T13_PROMPT: JSON.stringify(options.prompt) }),
+    ...(options.writer === undefined ? {} : { MUSE_T13_WRITER: options.writer }),
+    ...(options.count === undefined ? {} : { MUSE_T13_COUNT: String(options.count) }),
+  };
+  return new Promise<T13Run>((resolve, reject) => {
+    const child = spawn(process.execPath, [T13_FIXTURE], {
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    let buffer = "";
+    let ready: Record<string, unknown> | null = null;
+    let result: Record<string, unknown> | null = null;
+    let timedOut = false;
+    const consume = (final: boolean): void => {
+      const lines = buffer.split("\n");
+      buffer = final ? "" : (lines.pop() ?? "");
+      for (const line of lines) {
+        if (line.startsWith("T13-READY ")) {
+          ready = JSON.parse(line.slice("T13-READY ".length)) as Record<string, unknown>;
+          if (options.killOnReady === true) child.kill("SIGKILL");
+        } else if (line.startsWith("T13-RESULT ")) {
+          result = JSON.parse(line.slice("T13-RESULT ".length)) as Record<string, unknown>;
+        }
+      }
+    };
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      stdout += chunk;
+      buffer += chunk;
+      consume(false);
+    });
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+    }, T13_TIMEOUT_MS);
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      consume(true);
+      resolve({ code, signal, stdout, stderr, ready, result, timedOut });
+    });
+  });
+}
+
+function t13Env(dir: string): NodeJS.ProcessEnv {
+  return { XDG_STATE_HOME: dir } as NodeJS.ProcessEnv;
+}
+
+function t13Journal(dir: string, session: string): JournalRead {
+  const path = journalPath(session, t13Env(dir));
+  let text = "";
+  try {
+    text = readFileSync(path, "utf8");
+  } catch {
+    text = "";
+  }
+  return parseJournalText(text, session);
+}
+
+function t13EffectCount(dir: string): number {
+  try {
+    return readFileSync(join(dir, "effects.jsonl"), "utf8")
+      .split("\n")
+      .filter((line) => line.length > 0).length;
+  } catch {
+    return 0;
+  }
+}
+
+function t13LastPhase(read: JournalRead): string | undefined {
+  return read.rows.at(-1)?.phase;
+}
+
+type T13PromptKind =
+  | "matching-call"
+  | "matching-result"
+  | "unrelated"
+  | "stale-same-id"
+  | "compacted-result";
+
+function t13Prompt(kind: T13PromptKind): unknown {
+  const call = (args: unknown) => ({
+    role: "assistant",
+    content: [{ type: "tool-call", toolCallId: "muse_tool_1", toolName: "lookup", input: args }],
+  });
+  const result = (value: string) => ({
+    role: "tool",
+    content: [
+      {
+        type: "tool-result",
+        toolCallId: "muse_tool_1",
+        toolName: "lookup",
+        output: { type: "text", value },
+      },
+    ],
+  });
+  const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+  if (kind === "unrelated") {
+    return [{ role: "system", content: "sys" }, user("something else entirely")];
+  }
+  if (kind === "stale-same-id") {
+    return [
+      { role: "system", content: "sys" },
+      user("run it"),
+      call({ q: "two" }),
+      result("stale answer for a different logical call"),
+      user("continue"),
+    ];
+  }
+  if (kind === "compacted-result") {
+    return [
+      { role: "system", content: "sys" },
+      user("run it"),
+      result("a result whose call was compacted away"),
+      user("continue"),
+    ];
+  }
+  if (kind === "matching-result") {
+    return [
+      { role: "system", content: "sys" },
+      user("run it"),
+      call({ q: "one" }),
+      result("the real answer"),
+      user("continue"),
+    ];
+  }
+  return [
+    { role: "system", content: "sys" },
+    user("run it"),
+    call({ q: "one" }),
+    user("continue"),
+  ];
+}
+
+function t13Recovery(result: Record<string, unknown> | null, field: string): Record<string, unknown> {
+  const value = result?.[field];
+  expect(value).toBeDefined();
+  return value as Record<string, unknown>;
+}
+
+/** Classifies a terminal-write report. A swallowed fsync must not read clean. */
+function fsyncVerdict(report: Record<string, unknown>): string {
+  const failures = Number(report.fsyncFailures ?? 0);
+  const error = report.error as { code?: string } | null | undefined;
+  const dispatch = Number(report.dispatch ?? 0);
+  if (failures === 0) return "clean";
+  if (error) return "surfaced";
+  return dispatch > 0 ? "false-success" : "swallowed-before-dispatch";
+}
+
+async function withT13Dir(body: (dir: string) => Promise<void>): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "muse-t13-"));
+  try {
+    await body(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+describe("T13 failpoint opt-in", () => {
+  test("the child refuses to run without MUSE_FAILPOINTS_ALLOW=1", async () => {
+    await withT13Dir(async (dir) => {
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        MUSE_T13_MODE: "success",
+        MUSE_T13_SESSION: "oc-t13-no-opt-in",
+        XDG_STATE_HOME: dir,
+        MUSE_T13_EFFECTS: join(dir, "effects.jsonl"),
+      };
+      delete env.MUSE_FAILPOINTS_ALLOW;
+      const outcome = await new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
+        const child = spawn(process.execPath, [T13_FIXTURE], {
+          env,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stderr = "";
+        child.stderr?.setEncoding("utf8");
+        child.stderr?.on("data", (chunk: string) => {
+          stderr += chunk;
+        });
+        child.on("error", reject);
+        child.on("close", (code) => resolve({ code, stderr }));
+      });
+      expect(outcome.code).toBe(2);
+      expect(outcome.stderr).toContain("MUSE_FAILPOINTS_ALLOW=1");
+      expect(t13Journal(dir, "oc-t13-no-opt-in").rows).toHaveLength(0);
+    });
+  });
+});
+
+describe("T13 process death at each journal boundary", () => {
+  const cases: ReadonlyArray<{
+    boundary: string;
+    phase: "INTENT" | "ARMED";
+    effect: 0 | 1;
+    torn: boolean;
+    prompt: T13PromptKind;
+    unknown: 0 | 1;
+    donePrompt: 0 | 1;
+  }> = [
+    { boundary: "after-intent", phase: "INTENT", effect: 0, torn: false, prompt: "matching-call", unknown: 1, donePrompt: 0 },
+    { boundary: "before-handoff", phase: "INTENT", effect: 0, torn: false, prompt: "matching-call", unknown: 1, donePrompt: 0 },
+    { boundary: "after-armed", phase: "ARMED", effect: 0, torn: false, prompt: "matching-call", unknown: 1, donePrompt: 0 },
+    { boundary: "mid-call", phase: "ARMED", effect: 0, torn: false, prompt: "matching-call", unknown: 1, donePrompt: 0 },
+    { boundary: "after-effect", phase: "ARMED", effect: 1, torn: false, prompt: "matching-result", unknown: 0, donePrompt: 1 },
+    { boundary: "mid-done", phase: "ARMED", effect: 1, torn: true, prompt: "matching-result", unknown: 0, donePrompt: 1 },
+  ];
+
+  for (const entry of cases) {
+    test(`${entry.boundary} is reachable, recoverable, and not re-executed`, async () => {
+      await withT13Dir(async (dir) => {
+        const session = `oc-t13-${entry.boundary}`;
+        const crash = await spawnT13({
+          mode: "crash",
+          boundary: entry.boundary,
+          session,
+          dir,
+          killOnReady: true,
+        });
+        expect(crash.timedOut).toBe(false);
+        expect(crash.signal).toBe("SIGKILL");
+        expect(crash.ready?.boundary).toBe(entry.boundary);
+        expect(crash.ready?.phase).toBe(entry.phase);
+        // Coincident boundaries: before-handoff is the same physical point as
+        // after-intent under the current emit order.
+        if (entry.boundary === "before-handoff") {
+          const after = await spawnT13({
+            mode: "crash",
+            boundary: "after-intent",
+            session: `${session}-coincidence`,
+            dir,
+            killOnReady: true,
+          });
+          expect(after.ready?.phase).toBe(crash.ready?.phase);
+          expect(after.ready?.dispatch).toBe(crash.ready?.dispatch);
+        }
+
+        const before = t13Journal(dir, session);
+        expect(t13LastPhase(before)).toBe(entry.phase);
+        expect(before.torn).toBe(entry.torn);
+        expect(before.unresolved).toHaveLength(1);
+        // `ARMED` exists only after the tool-call part was enqueued.
+        expect(crash.ready?.dispatch).toBe(entry.phase === "ARMED" ? 1 : 0);
+        expect(t13EffectCount(dir)).toBe(entry.effect);
+
+        const recovery = await spawnT13({
+          mode: "recover",
+          session,
+          dir,
+          prompt: t13Prompt(entry.prompt),
+        });
+        expect(recovery.timedOut).toBe(false);
+        expect(recovery.code).toBe(0);
+        const report = recovery.result ?? {};
+        expect(report.unknown).toBe(entry.unknown);
+        expect(report.unknownStatus).toBe(entry.unknown === 1);
+        // An injected unknown is never labelled `ok`; a real prompt result is.
+        expect(report.okStatus).toBe(entry.unknown === 0);
+        expect(report.effectsAfter).toBe(entry.effect);
+        const after = t13Recovery(recovery.result, "after");
+        expect(after.donePrompt).toBe(entry.donePrompt);
+        expect(after.unresolved).toBe(entry.donePrompt === 1 ? 0 : 1);
+        // No new dispatch or arm: the restart never re-issues the call.
+        expect(after.intents).toBe(before.rows.filter((row) => row.phase === "INTENT").length);
+        expect(after.armed).toBe(before.rows.filter((row) => row.phase === "ARMED").length);
+
+        if (entry.boundary === "mid-done") {
+          // The torn fragment is dropped, and the restart's DONE is readable.
+          expect(after.torn).toBe(false);
+          expect(after.invalid).toBe(1);
+          expect(after.phases).toContain("DONE");
+          expect(report.unknown).toBe(0);
+        } else {
+          expect(after.invalid).toBe(0);
+          expect(after.torn).toBe(false);
+        }
+      });
+    });
+  }
+});
+
+describe("T13 terminal write failures", () => {
+  test("ENOSPC at INTENT refuses the dispatch and never records the call", async () => {
+    await withT13Dir(async (dir) => {
+      const session = "oc-t13-enospc";
+      const terminal = await spawnT13({ mode: "terminal", boundary: "enospc-intent", session, dir });
+      expect(terminal.code).toBe(0);
+      expect(terminal.ready?.boundary).toBe("enospc-intent");
+      const report = terminal.result ?? {};
+      expect((report.error as { code?: string } | null)?.code).toBe("ENOSPC");
+      expect(report.dispatch).toBe(0);
+      expect(report.pending).toBe(0);
+      expect(report.effect).toBe(0);
+      expect(t13Journal(dir, session).rows).toHaveLength(0);
+
+      const recovery = await spawnT13({
+        mode: "recover",
+        session,
+        dir,
+        prompt: t13Prompt("matching-call"),
+      });
+      expect(recovery.result?.unknown).toBe(0);
+      expect(t13Recovery(recovery.result, "after").donePrompt).toBe(0);
+      expect(recovery.result?.effectsAfter).toBe(0);
+    });
+  });
+
+  test("fsync EIO surfaces even when the INTENT bytes are visible", async () => {
+    await withT13Dir(async (dir) => {
+      const session = "oc-t13-eio";
+      const terminal = await spawnT13({ mode: "terminal", boundary: "fsync-eio", session, dir });
+      expect(terminal.code).toBe(0);
+      expect(terminal.ready?.boundary).toBe("fsync-eio");
+      const report = terminal.result ?? {};
+      expect((report.error as { code?: string } | null)?.code).toBe("EIO");
+      expect(report.dispatch).toBe(0);
+      expect(report.effect).toBe(0);
+      expect(fsyncVerdict(report)).toBe("surfaced");
+      // The bytes are there; the write still failed. Both are reported.
+      const before = t13Journal(dir, session);
+      expect(before.rows.map((row) => row.phase)).toEqual(["INTENT"]);
+      expect(before.unresolved).toHaveLength(1);
+
+      const recovery = await spawnT13({
+        mode: "recover",
+        session,
+        dir,
+        prompt: t13Prompt("matching-call"),
+      });
+      expect(recovery.result?.unknown).toBe(1);
+      expect(recovery.result?.unknownStatus).toBe(true);
+      expect(recovery.result?.effectsAfter).toBe(0);
+      expect(t13Recovery(recovery.result, "after").intents).toBe(1);
+    });
+  });
+
+  test("negative control: a swallowed fsync error is caught by the oracle", async () => {
+    await withT13Dir(async (dir) => {
+      const terminal = await spawnT13({
+        mode: "terminal",
+        boundary: "swallow-fsync",
+        session: "oc-t13-swallow",
+        dir,
+      });
+      expect(terminal.code).toBe(0);
+      expect(terminal.ready?.boundary).toBe("swallow-fsync");
+      const report = terminal.result ?? {};
+      expect(report.fsyncFailures).toBe(1);
+      expect(report.error).toBeNull();
+      // The broken variant enqueued a part after a failed flush.
+      expect(report.dispatch).toBe(1);
+      expect(fsyncVerdict(report)).toBe("false-success");
+    });
+  });
+});
+
+describe("T13 recovery controls", () => {
+  test("uninterrupted success closes the call once and is not replayed", async () => {
+    await withT13Dir(async (dir) => {
+      const session = "oc-t13-success";
+      const success = await spawnT13({ mode: "success", session, dir });
+      expect(success.code).toBe(0);
+      expect(success.result?.dispatch).toBe(1);
+      expect(success.result?.effect).toBe(1);
+      const before = t13Journal(dir, session);
+      expect(before.rows.map((row) => row.phase)).toEqual(["INTENT", "ARMED", "DONE"]);
+      expect(before.unresolved).toHaveLength(0);
+
+      const recovery = await spawnT13({
+        mode: "recover",
+        session,
+        dir,
+        prompt: t13Prompt("matching-result"),
+      });
+      expect(recovery.result?.unknown).toBe(0);
+      expect(recovery.result?.effectsAfter).toBe(1);
+      expect(t13Recovery(recovery.result, "after").donePrompt).toBe(0);
+      expect(t13Journal(dir, session).rows).toHaveLength(3);
+    });
+  });
+
+  test("an unrelated prompt leaves the unresolved call alone", async () => {
+    await withT13Dir(async (dir) => {
+      const session = "oc-t13-unrelated";
+      await spawnT13({ mode: "crash", boundary: "after-intent", session, dir, killOnReady: true });
+      const recovery = await spawnT13({
+        mode: "recover",
+        session,
+        dir,
+        prompt: t13Prompt("unrelated"),
+      });
+      expect(recovery.result?.unknown).toBe(0);
+      expect(recovery.result?.effectsAfter).toBe(0);
+      expect(t13Recovery(recovery.result, "after").unresolved).toBe(1);
+      expect(t13Journal(dir, session).rows).toHaveLength(1);
+    });
+  });
+
+  test("an existing matching result closes the call DONE with no new effect", async () => {
+    await withT13Dir(async (dir) => {
+      const session = "oc-t13-matched";
+      await spawnT13({ mode: "crash", boundary: "after-armed", session, dir, killOnReady: true });
+      const recovery = await spawnT13({
+        mode: "recover",
+        session,
+        dir,
+        prompt: t13Prompt("matching-result"),
+      });
+      expect(recovery.result?.unknown).toBe(0);
+      expect(recovery.result?.effectsAfter).toBe(0);
+      const after = t13Recovery(recovery.result, "after");
+      expect(after.donePrompt).toBe(1);
+      expect(after.unresolved).toBe(0);
+      const read = t13Journal(dir, session);
+      expect(read.rows.at(-1)?.phase).toBe("DONE");
+      expect(read.rows.at(-1)?.source).toBe("prompt");
+    });
+  });
+
+  test("a stale same-id result with different args cannot close the call", async () => {
+    await withT13Dir(async (dir) => {
+      const session = "oc-t13-stale";
+      await spawnT13({ mode: "crash", boundary: "after-intent", session, dir, killOnReady: true });
+      const recovery = await spawnT13({
+        mode: "recover",
+        session,
+        dir,
+        // Same provider id, different arguments, real result bytes.
+        prompt: t13Prompt("stale-same-id"),
+      });
+      expect(recovery.result?.unknown).toBe(0);
+      expect(recovery.result?.unknownStatus).toBe(false);
+      expect(recovery.result?.effectsAfter).toBe(0);
+      const after = t13Recovery(recovery.result, "after");
+      expect(after.donePrompt).toBe(0);
+      expect(after.unresolved).toBe(1);
+      const read = t13Journal(dir, session);
+      expect(read.rows.some((row) => row.phase === "DONE")).toBe(false);
+      expect(read.unresolved).toHaveLength(1);
+    });
+  });
+
+  test("two unresolved calls on one provider id stay ambiguous", async () => {
+    await withT13Dir(async (dir) => {
+      const session = "oc-t13-ambiguous";
+      const path = journalPath(session, t13Env(dir));
+      let minted = 0;
+      const seeded = new Journal(session, new FileJournalBackend(path), {
+        mint: () => `seed-${++minted}`,
+      });
+      for (const input of [{ q: "one" }, { q: "two" }]) {
+        const call = seeded.intent({ toolCallId: "muse_tool_1", tool: "lookup", input, turn: null });
+        seeded.armed(call);
+      }
+      const recovery = await spawnT13({
+        mode: "recover",
+        session,
+        dir,
+        prompt: t13Prompt("matching-result"),
+      });
+      expect(recovery.result?.unknown).toBe(0);
+      const after = t13Recovery(recovery.result, "after");
+      expect(after.donePrompt).toBe(0);
+      expect(after.unresolved).toBe(2);
+      expect(t13Journal(dir, session).rows.some((row) => row.phase === "DONE")).toBe(false);
+    });
+  });
+
+  test("concurrent writers append whole rows without merging", async () => {
+    await withT13Dir(async (dir) => {
+      const session = "oc-t13-concurrent";
+      const [left, right] = await Promise.all([
+        spawnT13({ mode: "concurrent", session, dir, writer: "a", count: 8 }),
+        spawnT13({ mode: "concurrent", session, dir, writer: "b", count: 8 }),
+      ]);
+      expect(left.code).toBe(0);
+      expect(right.code).toBe(0);
+      const read = t13Journal(dir, session);
+      expect(read.invalid).toBe(0);
+      expect(read.torn).toBe(false);
+      expect(read.rows).toHaveLength(16);
+      expect(new Set(read.rows.map((row) => row.id)).size).toBe(16);
+      expect(read.rows.every((row) => row.phase === "INTENT")).toBe(true);
+    });
+  });
+
+  test("a fork uses a separate journal and cannot close the parent's call", async () => {
+    await withT13Dir(async (dir) => {
+      const parent = "oc-t13-parent";
+      const fork = "oc-t13-fork";
+      expect(journalPath(parent, t13Env(dir))).not.toBe(journalPath(fork, t13Env(dir)));
+      await spawnT13({ mode: "crash", boundary: "after-intent", session: parent, dir, killOnReady: true });
+
+      const recovery = await spawnT13({
+        mode: "recover",
+        session: fork,
+        dir,
+        prompt: t13Prompt("matching-result"),
+      });
+      expect(recovery.result?.unknown).toBe(0);
+      const after = t13Recovery(recovery.result, "after");
+      expect(after.rows).toBe(0);
+      expect(after.donePrompt).toBe(0);
+      expect(t13Journal(dir, fork).rows).toHaveLength(0);
+      const parentRead = t13Journal(dir, parent);
+      expect(parentRead.unresolved).toHaveLength(1);
+      expect(parentRead.rows.some((row) => row.phase === "DONE")).toBe(false);
+    });
+  });
+
+  test("a compaction-shaped prompt does not turn absence into a retry", async () => {
+    await withT13Dir(async (dir) => {
+      const session = "oc-t13-compacted";
+      await spawnT13({ mode: "crash", boundary: "after-armed", session, dir, killOnReady: true });
+      const recovery = await spawnT13({
+        mode: "recover",
+        session,
+        dir,
+        // The call was compacted out; only its result remains.
+        prompt: t13Prompt("compacted-result"),
+      });
+      expect(recovery.result?.unknown).toBe(0);
+      const after = t13Recovery(recovery.result, "after");
+      expect(after.donePrompt).toBe(0);
+      expect(after.unresolved).toBe(1);
+      expect(after.intents).toBe(1);
+      expect(t13EffectCount(dir)).toBe(0);
+    });
   });
 });

@@ -9,10 +9,12 @@ import {
   closeSync,
   existsSync,
   fchmodSync,
+  fstatSync,
   fsyncSync,
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -104,7 +106,15 @@ const DIRECTORY_FSYNC = process.platform !== "win32";
 
 /** The real single-file backend: `O_APPEND`, `0600`, `0700`, fsync. */
 export class FileJournalBackend implements JournalBackend {
-  constructor(readonly path: string) {}
+  /**
+   * `sync` is the file-descriptor flush. It is injectable only so crash tests
+   * can make a real `fsync` fail after the bytes are written; production keeps
+   * the default. Directory fsync is never injectable.
+   */
+  constructor(
+    readonly path: string,
+    private readonly sync: (fd: number) => void = fsyncSync,
+  ) {}
 
   append(line: string, durable: boolean): void {
     const directory = dirname(this.path);
@@ -118,7 +128,7 @@ export class FileJournalBackend implements JournalBackend {
       }
     }
     const existed = existsSync(this.path);
-    const fd = openSync(this.path, "a", 0o600);
+    const fd = openSync(this.path, "a+", 0o600);
     try {
       if (DIRECTORY_FSYNC) {
         try {
@@ -127,12 +137,22 @@ export class FileJournalBackend implements JournalBackend {
           // Existing files keep their mode; creation already used 0600.
         }
       }
+      // A process killed mid-row leaves a fragment with no trailing newline.
+      // Appending after it would merge that fragment with this valid row and
+      // make the next record unreadable. Write the missing separator first: the
+      // fragment stays visible as one invalid line, and this row stays whole.
+      const size = fstatSync(fd).size;
+      if (size > 0) {
+        const last = Buffer.allocUnsafe(1);
+        readSync(fd, last, 0, 1, size - 1);
+        if (last[0] !== 0x0a) writeSync(fd, "\n");
+      }
       const buffer = Buffer.from(line, "utf8");
       let offset = 0;
       while (offset < buffer.length) {
         offset += writeSync(fd, buffer, offset, buffer.length - offset);
       }
-      if (durable) fsyncSync(fd);
+      if (durable) this.sync(fd);
     } finally {
       closeSync(fd);
     }
@@ -306,9 +326,12 @@ export interface RecoveryResult {
  * Reconcile unresolved journal calls with an incoming prompt.
  *
  * Pure: the caller writes the `DONE` rows. A result in the prompt closes the
- * matching call; a call that appears in the prompt with no result gets exactly
- * one explicit unknown result. A call absent from the prompt is left alone —
- * old calls are never injected into an unrelated step.
+ * matching call when the prompt's tool call carries the same provider id **and**
+ * the same argument hash; a call that appears in the prompt with no result gets
+ * exactly one explicit unknown result. A call absent from the prompt is left
+ * alone — old calls are never injected into an unrelated step. A same-id call
+ * with different arguments is a different logical call: its stale result closes
+ * nothing.
  *
  * Several unresolved rows can share one provider id because `muse_tool_n`
  * resets per process. That case is ambiguous: a single prompt result cannot be
@@ -323,15 +346,19 @@ export function recoverOutcomes(
   if (unresolved.length === 0) return { prompt, completed: [], injected: [] };
 
   const resultIds = new Set<string>();
-  const callIds = new Set<string>();
-  const callNames = new Map<string, string>();
+  // The provider id alone is not a logical-call key: `muse_tool_n` resets per
+  // process, so a prompt can carry a same-id call with different arguments. A
+  // prompt part is eligible only when its argument hash is the one recorded.
+  const callArgs = new Map<string, Set<string>>();
   for (const message of prompt) {
     if (message.role === "assistant" || message.role === "tool") {
       for (const part of message.content) {
         if (part.type === "tool-result") resultIds.add(part.toolCallId);
         if (part.type === "tool-call" && message.role === "assistant") {
-          callIds.add(part.toolCallId);
-          if (!callNames.has(part.toolCallId)) callNames.set(part.toolCallId, part.toolName);
+          const hashes = callArgs.get(part.toolCallId);
+          const hash = argsHash(part.input);
+          if (hashes === undefined) callArgs.set(part.toolCallId, new Set([hash]));
+          else hashes.add(hash);
         }
       }
     }
@@ -349,8 +376,11 @@ export function recoverOutcomes(
   for (const [toolCallId, calls] of byProvider) {
     if (calls.length !== 1) continue; // ambiguous: no DONE, no claim
     const call = calls[0]!;
+    const hashes = callArgs.get(toolCallId);
+    // One prompt call id with one argument hash, and it is this row's hash.
+    if (hashes === undefined || hashes.size !== 1 || !hashes.has(call.argsHash)) continue;
     if (resultIds.has(toolCallId)) completed.push(call);
-    else if (callIds.has(toolCallId)) inject.push(call);
+    else inject.push(call);
   }
 
   if (inject.length === 0) return { prompt, completed, injected: [] };
