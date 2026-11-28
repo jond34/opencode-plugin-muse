@@ -2305,6 +2305,84 @@ describe("ledger rows", () => {
     expect(first.seedHash).not.toBe(second.seedHash);
   });
 
+  /**
+   * A3: the seed hash is the identity of the whole prompt, not of the bytes a
+   * delta step happens to ship. Two routes reach the same prompt — one step
+   * that sends it whole, and two steps where the second is a prefix delta. The
+   * ledger hash must agree while the delta's rendered body is shorter. If the
+   * hash were taken over the fragment, the delta route would differ.
+   */
+  test("a delta step records the seed identity of the whole prompt", async () => {
+    const messages = (turns: Array<[string, string]>) =>
+      turns.map(([role, text]) => ({ role, content: [{ type: "text", text }] }));
+    const finalPrompt: Array<[string, string]> = [
+      ["user", "hi"],
+      ["assistant", "ok"],
+      ["user", "again"],
+    ];
+    const run = async (turns: Array<Array<[string, string]>>): Promise<Record<string, unknown>> => {
+      let row: Record<string, unknown> | undefined;
+      await withLedgerDirectory(async (directory) => {
+        let counter = 0;
+        const adapter = {
+          listModels: async () => [],
+          openSession: async () => {
+            const fake = fakeHost({ "turn/start": { turnId: "native-turn" } });
+            return MuseHarnessSession.fromNativeSession(
+              fake.host,
+              { sessionId: "oc", cwd: "/tmp" },
+              `native-${counter++}`,
+            );
+          },
+        } as unknown as MuseHarnessAdapter;
+        const registry = new MuseSessionRegistry(adapter);
+        const model = new MuseLanguageModel("muse-spark-1.3", {}, registry, "muse");
+        const streams: Array<Awaited<ReturnType<typeof model.doStream>>> = [];
+        try {
+          for (const [index, turn] of turns.entries()) {
+            streams.push(
+              await model.doStream({
+                prompt: messages(turn),
+                tools: [BRIDGE_TOOL],
+                headers: {
+                  [HEADERS.kind]: "primary",
+                  [HEADERS.session]: "oc",
+                  [HEADERS.directory]: "/tmp",
+                },
+              } as unknown as LanguageModelV3CallOptions),
+            );
+            const native = registry.peek("oc")?.muse as MuseHarnessSession | undefined;
+            native?.handleNotification({
+              method: "turn/started",
+              params: { turnId: "native-turn", sessionId: "native" },
+            } as never);
+            say(native!, `m${index + 1}`, "ok", "ok");
+            finishTurn(native!, { inputTokens: 10, outputTokens: 5 });
+            // Let the fire-and-forget append land before the next step.
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          row = await lastRow(directory);
+        } finally {
+          await registry.closeAll();
+          for (const stream of streams) {
+            await stream.stream.cancel().catch(() => {});
+          }
+        }
+      });
+      if (row === undefined) throw new Error("no row");
+      return row;
+    };
+
+    const whole = await run([finalPrompt]);
+    const delta = await run([[["user", "hi"]], finalPrompt]);
+    expect(delta.seed).toBe("delta");
+    expect(delta.seedReason).toBe("same");
+    // The delta shipped only the new turn, so the recorded wire body is short.
+    expect(delta.renderedChars as number).toBeLessThan(whole.renderedChars as number);
+    // The identity is still the whole prompt, so the two routes agree.
+    expect(delta.seedHash).toBe(whole.seedHash);
+  });
+
   test("a written row carries the admission wait and the tail fill", async () => {
     await withLedgerDirectory(async (directory) => {
       const { host } = fakeHost({ "turn/start": { turnId: "native-turn" } });
