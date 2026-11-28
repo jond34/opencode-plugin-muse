@@ -203,7 +203,7 @@ export interface TranscriptRender {
   readonly inputChars: number;
   /** Emitted source-body characters, after role rewriting. */
   readonly keptChars: number;
-  /** Emitted `[truncated …]` characters. */
+  /** Emitted loss-notice characters: `[truncated …]` markers and result stubs. */
   readonly markerChars: number;
   /** Emitted adapter characters: system separator, note, envelope, joins. */
   readonly framingChars: number;
@@ -505,7 +505,10 @@ function toolResultUnit(id: string, name: string, status: string, body: string):
       return accounting(
         `${toolOutputOpen(id, name, "omitted")}\n${stubBody}${close}`,
         0,
-        0,
+        // The stub is the in-band disclosure for this block: it names the tool
+        // and the size lost. Counting it as framing would leave a marker with
+        // no marker characters, which `audit()` rejects.
+        stubBody.length,
         body.length,
         body.trim().length > 0 ? body.length : 0,
       );

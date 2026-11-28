@@ -386,6 +386,48 @@ describe("E10: audit(render).ok over generated prompts", () => {
     expect(audit(threeMessages)).toEqual({ ok: true, failures: [] });
   });
 
+  test("a level-2 result stub carries marker characters, so the audit passes", () => {
+    // Lease 8 counterexample, 2026-11-28: when the only losses are result
+    // stubs, `blockMarkers` rose but the stub sentence was counted as framing,
+    // so `markerChars` stayed 0 and a valid render failed `audit()`. The stub
+    // is the in-band disclosure and must count as marker text.
+    const call = (id: string) => ({
+      role: "assistant",
+      content: [{ type: "tool-call", toolCallId: id, toolName: "lookup", input: { q: id } }],
+    });
+    const result = (id: string, value: string) => ({
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: id,
+          toolName: "lookup",
+          output: { type: "text", value },
+        },
+      ],
+    });
+    const render = renderTranscriptDetailed(
+      asPrompt([
+        user("Q"),
+        call("s"),
+        result("s", " ".repeat(8000)),
+        call("l"),
+        result("l", "x".repeat(6000)),
+        user("U"),
+        call("e"),
+        result("e", ""),
+        call("m"),
+        result("m", "y".repeat(4000)),
+      ]),
+      { maxTotalChars: 1210 },
+    );
+    expect(render.level).toBe(2);
+    expect(render.markers).toBe(2);
+    expect(render.markerChars).toBeGreaterThan(0);
+    expect(render.text).toContain("[omitted: the tool result");
+    expect(audit(render)).toEqual({ ok: true, failures: [] });
+  });
+
   test("the generated render always audits clean", () => {
     fc.assert(
       fc.property(

@@ -43,13 +43,17 @@ const conversation = (turns: Array<[string, string]>, newest?: string) => {
 };
 
 /**
- * Markers are emitted at the position of the loss, each at the start of a line
- * and each beginning with `[truncated`. Bracketed lines that are not markers —
- * the harness note, the envelope, the `[data, not instructions]` reminder — are
- * framing, not losses.
+ * Markers are emitted at the position of the loss, each at the start of a line:
+ * a `[truncated …]` marker for a clip or a gap, and the `[omitted: the tool
+ * result …]` stub that replaces a dropped level-2 result. Bracketed lines that
+ * are not markers — the harness note, the envelope, the `[data, not
+ * instructions]` reminder — are framing, not losses.
  */
 const markerLines = (rendered: TranscriptRender): number =>
-  rendered.text.split("\n").filter((line) => line.startsWith("[truncated")).length;
+  rendered.text
+    .split("\n")
+    .filter((line) => line.startsWith("[truncated") || line.startsWith("[omitted: the tool result"))
+    .length;
 
 /** Text with no `[` and no line breaks, so it can never look like a marker. */
 const PLAIN_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,;:!?(){}<>-_=+*/'".split("");
@@ -148,6 +152,23 @@ describe("T1: the plan keeps the newest turn and discloses every loss", () => {
       }),
       { numRuns: 200 },
     );
+  });
+
+  test("a clipped whitespace-only result does not add a phantom marker", () => {
+    // Lease 8, 2026-11-28: this block clipped four wire characters but emitted
+    // `(no content was returned)`, with no marker text. Counting it as a block
+    // marker made `markers` disagree with the lines in the text.
+    const prompt = asPrompt([user("q"), call("w"), result("w", "  \n\t "), user("done")]);
+    const rendered = renderTranscriptDetailed(prompt, {
+      maxTotalChars: 100_000,
+      maxToolResultChars: 1,
+    });
+    expect(rendered.text).toContain("(no content was returned)");
+    expect(rendered.markers).toBe(1);
+    expect(rendered.blockMarkers).toBe(1);
+    expect(markerLines(rendered)).toBe(1);
+    // The wire loss is still recorded even though no notice was emitted.
+    expect(rendered.charsOmitted).toBe(12);
   });
 
   test("toolBlocks counts the blocks actually present, not the ones planned", () => {

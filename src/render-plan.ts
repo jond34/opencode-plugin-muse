@@ -28,7 +28,7 @@ export interface UnitRender {
   readonly rewrites?: number;
   /** Emitted source-body characters, after role rewriting and before markup. */
   readonly keptChars: number;
-  /** Emitted `[truncated …]` characters. */
+  /** Emitted loss-notice characters: `[truncated …]` markers and result stubs. */
   readonly markerChars: number;
   /** Emitted adapter characters: envelope, reminder, separators, sentences. */
   readonly framingChars: number;
@@ -124,7 +124,7 @@ export interface PlanResult {
   readonly inputChars: number;
   /** Emitted source-body characters, after role rewriting. */
   readonly keptChars: number;
-  /** Emitted `[truncated …]` characters. */
+  /** Emitted loss-notice characters: `[truncated …]` markers and result stubs. */
   readonly markerChars: number;
   /** Emitted adapter characters, including all part separators. */
   readonly framingChars: number;
@@ -489,7 +489,11 @@ function appendUnits(
       lost(selection, unit, "clipped", rendered.omittedBodyChars);
     }
     if (rendered.omitted > 0) {
-      selection.blockMarkers += 1;
+      // Count a notice only when the block emitted notice text. A clipped
+      // whitespace-only result reports wire loss but renders the empty-result
+      // sentence, so counting it would make `markers` disagree with the lines
+      // in the text; the loss is still in `charsOmitted` and `truncated`.
+      if (rendered.markerChars > 0) selection.blockMarkers += 1;
       selection.charsOmitted += rendered.omitted;
     }
     // A stubbed unit carries no body, so its source rewrites are not in the
