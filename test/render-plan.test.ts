@@ -6,7 +6,7 @@ import {
   renderTranscriptDetailed,
   type TranscriptRender,
 } from "../src/transcript.js";
-import { clip, clipAtCodeUnits, fittedMarker, marker } from "../src/render-plan.js";
+import { clip, clipAtCodeUnits, fittedMarker, marker, planRender, type PlanUnit } from "../src/render-plan.js";
 
 /**
  * T1: suffix retention as a ladder.
@@ -697,9 +697,10 @@ describe("L6: a marker does not claim the dropped text is still available", () =
   });
 
   test("the harness note does not contradict the markers it introduces", () => {
-    // The note is emitted at level ≤ 2, so the cap has to be loose enough to
-    // keep the tool call while a body is still clipped. At this cap the render
-    // carries both the note and a block marker.
+    // The note is emitted only where a tool block survives and the cap can
+    // hold it, so the cap has to be loose enough to keep the call while a body
+    // is still clipped. At this cap the render carries both the note and a
+    // block marker.
     const prompt = asPrompt([user("q"), call("t0"), result("t0", "r".repeat(400))]);
     const rendered = renderTranscriptDetailed(prompt, {
       maxTotalChars: 700,
@@ -709,5 +710,195 @@ describe("L6: a marker does not claim the dropped text is still available", () =
     expect(rendered.text).toContain("[harness note]");
     expect(rendered.text).toContain("omitted for size and is not in this context");
     expect(rendered.text).not.toMatch(FORBIDDEN);
+  });
+});
+
+/**
+ * L6b: the harness note ("do not repeat a call whose result is present") is a
+ * statement about tool evidence. It is emitted only when the chosen level
+ * actually keeps a tool block and the cap can hold it; levels 3 and 4 keep no
+ * tool unit at all, so the note is dropped there rather than assert an
+ * antecedent the render cannot satisfy. The evidence those levels drop is
+ * disclosed by the span/gap marker, which is the mechanism already in place.
+ *
+ * The policy does not depend on model behaviour: it is a truth condition on
+ * the emitted text, not a claim that the note prevents a re-run.
+ */
+describe("L6b: the note follows retained tool evidence, not the level number", () => {
+  const NOTE = "[harness note]";
+
+  test("a normal budget keeps the note beside whole evidence", () => {
+    const rendered = renderTranscriptDetailed(
+      asPrompt([user("go"), call("t1"), result("t1", "y".repeat(40)), user("follow up now")]),
+      { maxTotalChars: 1_000 },
+    );
+    expect(rendered.level).toBe(0);
+    expect(rendered.text).toContain(NOTE);
+    expect(rendered.toolBlocks).toBe(2);
+    expect(rendered.markers).toBe(0);
+    expect(rendered.truncated).toBe(false);
+    expect(rendered.text.length).toBeLessThanOrEqual(1_000);
+  });
+
+  test("a tight cap with room keeps the note and discloses the clip", () => {
+    // Level 1 pays 261 chars for the note (259 + separator) out of the clipped
+    // body. The block marker says how much the body lost, so the note and the
+    // loss are both in the text.
+    const rendered = renderTranscriptDetailed(
+      asPrompt([user("go"), call("t1"), result("t1", "y".repeat(2_000)), user("follow up now")]),
+      { maxTotalChars: 600 },
+    );
+    expect(rendered.level).toBe(1);
+    expect(rendered.text).toContain(NOTE);
+    expect(rendered.toolBlocks).toBe(2);
+    expect(rendered.markers).toBeGreaterThan(0);
+    expect(markerLines(rendered)).toBe(rendered.markers);
+    expect(rendered.charsOmitted).toBeGreaterThan(0);
+    expect(rendered.truncated).toBe(true);
+    expect(rendered.text.length).toBeLessThanOrEqual(600);
+  });
+
+  test("a tight cap without room drops the note, not the conversation", () => {
+    // Level 0: every block fits; only the note does not. Framing loss takes no
+    // content with it, so no marker appears and `truncated` stays false.
+    const whole = renderTranscriptDetailed(
+      asPrompt([user("go"), call("t1"), result("t1", "y".repeat(40)), user("follow up now")]),
+      { maxTotalChars: 300 },
+    );
+    expect(whole.level).toBe(0);
+    expect(whole.text).not.toContain(NOTE);
+    expect(whole.toolBlocks).toBe(2);
+    expect(whole.markers).toBe(0);
+    expect(whole.truncated).toBe(false);
+    expect(whole.text).toContain("follow up now");
+
+    // Level 1: the note no longer fits even at the tightest body limit. The
+    // evidence stays (clipped) and its marker carries the loss.
+    const clipped = renderTranscriptDetailed(
+      asPrompt([user("go"), call("t1"), result("t1", "y".repeat(2_000)), user("follow up now")]),
+      { maxTotalChars: 300 },
+    );
+    expect(clipped.level).toBe(1);
+    expect(clipped.text).not.toContain(NOTE);
+    expect(clipped.toolBlocks).toBe(2);
+    expect(clipped.markers).toBe(1);
+    expect(clipped.truncated).toBe(true);
+    expect(clipped.text.length).toBeLessThanOrEqual(300);
+  });
+
+  test("a transcript with no tool block never gets the note", () => {
+    const textOnly: unknown[] = [];
+    for (let index = 0; index < 6; index += 1) {
+      textOnly.push(user(`turn-${index} ` + "w".repeat(300)));
+    }
+    // One loose render and one that falls to level 4: neither has evidence for
+    // the note to introduce.
+    for (const cap of [5_000, 400]) {
+      const rendered = renderTranscriptDetailed(asPrompt(textOnly), { maxTotalChars: cap });
+      expect(rendered.toolBlocks).toBe(0);
+      expect(rendered.text).not.toContain(NOTE);
+    }
+  });
+
+  test("the note tracks retained evidence: one prompt at level 1 and at level 3", () => {
+    const messages: unknown[] = [user("start here")];
+    for (let index = 0; index < 4; index += 1) {
+      messages.push(call(`t${index}`, "x".repeat(300)), result(`t${index}`, "y".repeat(600)));
+    }
+    messages.push(user("final question please"));
+
+    const retained = renderTranscriptDetailed(asPrompt(messages), {
+      maxTotalChars: 2_000,
+      maxToolResultChars: 400,
+    });
+    expect(retained.level).toBe(1);
+    expect(retained.toolBlocks).toBe(8);
+    expect(retained.text).toContain(NOTE);
+    expect(retained.text).toContain("[TOOL_CALL");
+
+    const omitted = renderTranscriptDetailed(asPrompt(messages), {
+      maxTotalChars: 1_400,
+      maxToolResultChars: 400,
+    });
+    expect(omitted.level).toBe(3);
+    expect(omitted.toolBlocks).toBe(0);
+    expect(omitted.text).not.toContain(NOTE);
+    expect(omitted.text).not.toContain("[TOOL_");
+    expect(omitted.text).toContain("of tool calls and results omitted");
+    expect(omitted.markers).toBe(1);
+  });
+
+  test("levels 3 and 4 never keep a tool block, so the note has no antecedent", () => {
+    // Level 3 replaces every tool-call, tool-result and note unit with one span
+    // marker; level 4 keeps `kind === "text"` units only. Both are structural,
+    // so no cap can produce a tool block at those levels.
+    const messages: unknown[] = [user("start here")];
+    for (let index = 0; index < 4; index += 1) {
+      messages.push(call(`t${index}`, "x".repeat(300)), result(`t${index}`, "y".repeat(600)));
+    }
+    messages.push(user("final question please"));
+
+    const seen = new Set<number>();
+    for (let cap = 0; cap <= 6_000; cap += 50) {
+      const rendered = renderTranscriptDetailed(asPrompt(messages), {
+        maxTotalChars: cap,
+        maxToolResultChars: 400,
+      });
+      const level = rendered.level ?? -1;
+      seen.add(level);
+      if (level >= 3) {
+        expect(rendered.toolBlocks).toBe(0);
+        expect(rendered.text).not.toContain("[TOOL_");
+      }
+      // The truth condition in the direction the note can fail: a note is
+      // never present without evidence for it.
+      if (rendered.text.includes(NOTE)) expect(rendered.toolBlocks).toBeGreaterThan(0);
+    }
+    // The sweep has to have exercised the levels the rule is about.
+    expect(seen.has(0)).toBe(true);
+    expect(seen.has(1)).toBe(true);
+    expect(seen.has(3)).toBe(true);
+    expect(seen.has(4)).toBe(true);
+  });
+
+  test("a tool unit that renders no text is not evidence (contract witness)", () => {
+    // The old gate asked whether a tool unit was *planned*, not whether it
+    // emitted a block. A `tool: true` unit whose read returns "" passed that
+    // gate, so the note appeared with no `[TOOL_` line to describe. Tool
+    // units built by `transcript.ts` always render an envelope, so this is a
+    // contract witness, not a shipped shape.
+    const unit = (text: string, tool: boolean): PlanUnit => ({
+      kind: tool ? "tool-result" : "text",
+      bodyChars: text.length,
+      sourceChars: text.length,
+      tool,
+      turn: "t0",
+      read: () => ({
+        text,
+        omitted: 0,
+        keptChars: text.length,
+        markerChars: 0,
+        framingChars: 0,
+        omittedBodyChars: 0,
+      }),
+    });
+    const plan = (units: PlanUnit[]) =>
+      planRender({
+        turns: [{ units, signature: "t0" }],
+        budget: 1_000,
+        note: "[harness note] The tool calls and results below already ran.",
+        headTurn: 0,
+        maxBodyChars: 1_000,
+      });
+
+    const empty = plan([unit("hello", false), unit("", true)]);
+    expect(empty.toolBlocks).toBe(0);
+    expect(empty.parts.join("\n\n")).not.toContain("[harness note]");
+
+    // The control: the same shape with text keeps the note, so the gate is
+    // about emitted evidence, not about the tool flag.
+    const evidence = plan([unit("hello", false), unit("[TOOL_OUTPUT] data", true)]);
+    expect(evidence.toolBlocks).toBe(1);
+    expect(evidence.parts.join("\n\n")).toContain("[harness note]");
   });
 });

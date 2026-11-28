@@ -90,7 +90,13 @@ export interface PlanInput {
   readonly turns: readonly PlanTurn[];
   /** Characters available to the replay body, including the harness note. */
   readonly budget: number;
-  /** Adapter framing; dropped first because losing it loses no content. */
+  /**
+   * Adapter framing; dropped first because losing it loses no content. It is
+   * a statement about the tool blocks below it, so it is emitted only when the
+   * chosen level actually keeps one (levels 3 and 4 keep none) and the cap can
+   * hold it. At level 1 it is paid for out of clipped bodies, which carry their
+   * own marker (L6b).
+   */
   readonly note: string;
   /** Index of the turn holding the first user message; always pinned. */
   readonly headTurn: number;
@@ -489,7 +495,9 @@ function appendUnits(
     // A stubbed unit carries no body, so its source rewrites are not in the
     // text and are not counted. Only the render that was actually emitted counts.
     if (stub === undefined || rendered !== stub) selection.headerRewrites += rendered.rewrites ?? 0;
-    if (unit.tool) selection.toolBlocks += 1;
+    // A block with no text is not evidence. Counting it would let the harness
+    // note claim tool evidence the reader cannot see (L6b).
+    if (unit.tool && rendered.text.length > 0) selection.toolBlocks += 1;
   }
   closeSpan();
 }
@@ -585,16 +593,26 @@ function tryLevel(
   maxBody: number,
   reader: Reader,
 ): Selection | undefined {
-  const keptUnits = [...layout.head, ...layout.tail];
-  const noteWanted = level <= 2 && keptUnits.some((unit) => unit.tool);
-  const attempts = noteWanted ? [note, ""] : [""];
+  // The note describes tool evidence. Levels 3 and 4 keep no tool unit at all,
+  // so emitting it there would assert "the tool calls and results below already
+  // ran" about a render with none. The gate is the emitted blocks, not the
+  // level number: if a later level learns to keep one, it gets the note back
+  // for free.
+  const hasTool = [...layout.head, ...layout.tail].some((unit) => unit.tool);
+  const attempts = note.length > 0 && hasTool ? [note, ""] : [""];
   for (const noteText of attempts) {
     const selection =
       level === 1
         ? fitTight(layout, noteText, maxBody, budget, reader)
         : buildLevel(level, layout, noteText, maxBody, maxBody, reader);
-    if (selection !== undefined && sizeOf(selection.parts) <= budget) return selection;
-    if (noteText.length === 0) break;
+    if (selection === undefined || sizeOf(selection.parts) > budget) {
+      if (noteText.length === 0) return undefined;
+      continue;
+    }
+    // A tool unit whose body rendered empty is not evidence, so the note is
+    // retried without it; the losing selection is discarded, not trimmed.
+    if (noteText.length > 0 && selection.toolBlocks === 0) continue;
+    return selection;
   }
   return undefined;
 }
