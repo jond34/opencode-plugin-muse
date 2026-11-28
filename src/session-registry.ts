@@ -103,7 +103,18 @@ export interface StepStats {
   readonly headerRewrites?: number;
   readonly imageCount?: number;
   readonly imageBytes?: number;
+  /**
+   * Coarse legacy switch, kept for rows written before the token basis
+   * existed. New code reads `basis`; this stays `plan` for every non-legacy
+   * basis so an old consumer still sees "not the fixed pair".
+   */
   readonly budgetBasis?: "legacy" | "plan";
+  /** Which rule produced the budget: host snapshot, prior, override, legacy. */
+  readonly basis?: "host" | "prior" | "legacy" | "override";
+  /** Estimated input tokens (host used + delta, or the prior over the body). */
+  readonly estimatedInputTokens?: number;
+  /** Host-reported context high-water mark. Never billed input. */
+  readonly usedTokens?: number;
   /**
    * L4c: the eviction level of the full-seed render this step delivered, and
    * the sparse loss ledger beside it. Present only on a full seed: a delta
@@ -299,11 +310,19 @@ export class LiveSession {
    * that field.
    */
   prependPreamble(preamble: string): boolean {
-    if (preamble.length === 0) return false;
-    if (this.preamble === preamble && (this.preambleSent || this.nativeDeveloperPrompt)) return false;
+    if (!this.preambleWouldPrepend(preamble)) return false;
     this.preamble = preamble;
     this.preambleSent = true;
     return true;
+  }
+
+  /**
+   * Whether `prependPreamble` would add this value to the next new turn.
+   * Pure, so an admission check can price the preamble without moving state.
+   */
+  preambleWouldPrepend(preamble: string): boolean {
+    if (preamble.length === 0) return false;
+    return !(this.preamble === preamble && (this.preambleSent || this.nativeDeveloperPrompt));
   }
 
   constructor(
@@ -828,6 +847,11 @@ export class LiveSession {
       ...(this.stepStats.imageCount === undefined ? {} : { imageCount: this.stepStats.imageCount }),
       ...(this.stepStats.imageBytes === undefined ? {} : { imageBytes: this.stepStats.imageBytes }),
       ...(this.stepStats.budgetBasis === undefined ? {} : { budgetBasis: this.stepStats.budgetBasis }),
+      ...(this.stepStats.basis === undefined ? {} : { basis: this.stepStats.basis }),
+      ...(this.stepStats.estimatedInputTokens === undefined
+        ? {}
+        : { estimatedInputTokens: this.stepStats.estimatedInputTokens }),
+      ...(this.stepStats.usedTokens === undefined ? {} : { usedTokens: this.stepStats.usedTokens }),
       ...(this.stepStats.level === undefined ? {} : { level: this.stepStats.level }),
       ...(this.stepStats.actions === undefined ? {} : { actions: this.stepStats.actions }),
       ...(this.stepStats.auditOk === undefined ? {} : { auditOk: this.stepStats.auditOk }),

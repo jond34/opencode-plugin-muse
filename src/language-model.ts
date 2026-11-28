@@ -10,7 +10,8 @@ import type { HarnessToolResult } from "./contract/index.js";
 import { base64ByteLength, toolResultContentParts } from "./attachments.js";
 import { audit } from "./audit.js";
 import { writeContextNotice } from "./context-notice.js";
-import { legacyBudgetPlan } from "./context-budget.js";
+import { planBudget, type BudgetPlan } from "./context-budget.js";
+import { resolveModelLimits, type ModelLimits } from "./model-limits.js";
 import { resolveEffort, type ModelEffort } from "./effort.js";
 import {
   fingerprintTranscript,
@@ -175,6 +176,32 @@ export class MuseLanguageModel implements LanguageModelV3 {
     throw new Error("Muse models only support streaming");
   }
 
+  /**
+   * The window and output limits this request resolves to: an explicit
+   * `MUSE_CONTEXT_LIMIT`/`MUSE_OUTPUT_LIMIT` override, a catalog/table value,
+   * or the conservative fallback. A fallback window is unknown, not observed,
+   * so the planner labels it `legacy` rather than pretending to a token fit.
+   */
+  private modelLimits(): ModelLimits {
+    // OpenCode's provider options are the documented carrier here; a `limit`
+    // record is read too in case the host passes the model's resolved limits,
+    // so the output reserve is the real max output when it is visible. An
+    // absent record stays the conservative fallback, never a guess.
+    const rawLimit = this.settings.limit;
+    const limit =
+      typeof rawLimit === "object" && rawLimit !== null
+        ? (rawLimit as Record<string, unknown>)
+        : {};
+    return resolveModelLimits(
+      {
+        modelId: this.modelId,
+        contextLimit: limit.context ?? this.settings.contextLimit,
+        outputLimit: limit.output ?? this.settings.outputLimit,
+      },
+      process.env,
+    );
+  }
+
   async doStream(options: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> {
     // Sections, in order: 1 headers (kind, session, directory, effort); 2 tools
     // to bridge definitions, with non-primary kinds leaving for `runUtility`;
@@ -312,6 +339,11 @@ export class MuseLanguageModel implements LanguageModelV3 {
     // next user turn below.
     const pressure = live.pressureReseed;
     let wasFresh = live.isFresh;
+    // The slice baseline is local until the turn is admitted. Committing
+    // `promptLength`/`markSeen` first would make a refused first step look
+    // already delivered, and the retry would send a delta where a full seed
+    // was needed.
+    let baseline = live.promptLength;
     if (wasFresh) {
       // A resumed session already holds the conversation Muse has seen, so
       // seed the diff just before the new user message.
@@ -320,16 +352,15 @@ export class MuseLanguageModel implements LanguageModelV3 {
       // instruction OpenCode appends at the step cap. Seeding past either one
       // would leave the step with nothing to send.
       const deliverable = last?.role === "user" || trailingInstruction(options.prompt) !== undefined;
-      live.promptLength = Math.max(0, options.prompt.length - (deliverable ? 1 : 0));
-      live.markSeen();
+      baseline = Math.max(0, options.prompt.length - (deliverable ? 1 : 0));
     }
     // The digest is the first message of the native window, so it must not be
     // sliced back in as a user turn. This also survives a restart, where the
     // resumed session already holds the digest. An untrusted checkpoint (a
     // rewind, or a legacy digest reseed) is different: the digest is history
     // that the full seed must carry, so the baseline stays at the last user.
-    if (nativeCheckpoint && checkpointIndex >= 0) live.promptLength = checkpointIndex + 1;
-    let fresh = options.prompt.slice(live.promptLength);
+    if (nativeCheckpoint && checkpointIndex >= 0) baseline = checkpointIndex + 1;
+    let fresh = options.prompt.slice(baseline);
 
     // A mid-session native rewrite is only safe to heal at a new user turn: a
     // tool-loop continuation may finish on Muse's summary, but the next user
@@ -380,8 +411,7 @@ export class MuseLanguageModel implements LanguageModelV3 {
       await rebuild();
       reseed = true;
       wasFresh = true;
-      live.markSeen();
-      live.promptLength = 0;
+      baseline = 0;
       fresh = options.prompt;
     }
 
@@ -400,6 +430,8 @@ export class MuseLanguageModel implements LanguageModelV3 {
     let seedFull = false;
     let seedReason = "first";
     let rendered: TranscriptRender = EMPTY_RENDER;
+    /** The plan this step is admitted under, once its body is known. */
+    let budget: BudgetPlan | undefined;
     // Identity of the transcript this step delivers. It is the body a fresh
     // seed of this prompt would send, even on a step that sends only a delta:
     // the prefix Muse holds is the whole conversation, so a delta's wire body
@@ -492,6 +524,23 @@ export class MuseLanguageModel implements LanguageModelV3 {
           seedReason = "same";
           rendered = EMPTY_RENDER;
         }
+        // Admission comes before any state moves: a refused step must not
+        // consume the compaction, replace render memory, or mark the prompt
+        // seen. The estimate is unmeasured (see `planBudget`); an unknown
+        // window falls back to the legacy character caps instead of gating.
+        const bodyChars = seedFull ? rendered.text.length : turn.text.length;
+        const prependChars = live.preambleWouldPrepend(preamble) ? preamble.length + 2 : 0;
+        budget = planBudget({
+          limits: this.modelLimits(),
+          snapshot: live.muse.contextUsage,
+          deltaChars: bodyChars + prependChars,
+          toolSchemaChars: stableStringify(toolDefs).length,
+        });
+        if (!budget.admitted) {
+          throw new Error(
+            `Muse context budget has no room for output: ~${budget.estimatedInputTokens} input + ${budget.toolSchemaTokens} schema + ${budget.outputReserve} reserved output tokens do not fit the ${budget.windowTokens}-token window (basis: ${budget.basis})`,
+          );
+        }
         if (seedFull) {
           // The compaction is explained by this seed; do not reseed the next
           // user turn for the same event.
@@ -576,8 +625,18 @@ export class MuseLanguageModel implements LanguageModelV3 {
       });
     }
     live.promptLength = options.prompt.length;
+    live.markSeen();
     await this.registry.rememberTranscript(sessionID, fingerprints);
-    const budget = legacyBudgetPlan();
+    // A steered step never reached the admission block, so it still needs a
+    // plan for the row. It is not gated: the turn was already running.
+    const budgetForRow =
+      budget ??
+      planBudget({
+        limits: this.modelLimits(),
+        snapshot: live.muse.contextUsage,
+        deltaChars: seedFull ? rendered.text.length : (turn?.text.length ?? 0),
+        toolSchemaChars: stableStringify(toolDefs).length,
+      });
     // Which layers form the request prefix. Recorded beside the byte hash so a
     // cache bust can be attributed to a layer instead of a Merkle chain.
     const systemHash = systemText.length > 0 ? sha256(systemText) : null;
@@ -621,7 +680,12 @@ export class MuseLanguageModel implements LanguageModelV3 {
       headerRewrites: seedFull ? rendered.headerRewrites : 0,
       imageCount,
       imageBytes,
-      budgetBasis: budget.basis,
+      // `budgetBasis` stays the coarse legacy/plan switch old rows used;
+      // `basis` names the rule and the two token fields carry the numbers.
+      budgetBasis: budgetForRow.basis === "legacy" ? ("legacy" as const) : ("plan" as const),
+      basis: budgetForRow.basis,
+      estimatedInputTokens: budgetForRow.estimatedInputTokens,
+      ...(budgetForRow.usedTokens === undefined ? {} : { usedTokens: budgetForRow.usedTokens }),
       systemHash,
       preambleHash,
       seedHash: seedIdentityHash,

@@ -184,6 +184,39 @@ describe("usage ledger", () => {
     expect(Object.keys(row)).not.toContain("systemText");
   });
 
+  test("records the token basis, estimated input, and host used tokens", async () => {
+    const env = tempEnv();
+    await appendUsage(
+      entry({
+        basis: "host",
+        estimatedInputTokens: 11_500,
+        usedTokens: 10_000,
+        renderedChars: 2_730,
+      }),
+      env,
+    );
+    const row = JSON.parse(
+      readFileSync(ledgerPath(new Date("2026-11-19T12:00:00.000Z"), env), "utf8").trim(),
+    );
+    expect(row).toMatchObject({
+      basis: "host",
+      estimatedInputTokens: 11_500,
+      usedTokens: 10_000,
+      // The estimate is a planning number beside the billed total; neither is
+      // derived from the other or from `renderedChars`.
+      input: 100,
+      renderedChars: 2_730,
+    });
+  });
+
+  test("an old row without the token basis still summarizes", async () => {
+    const env = tempEnv();
+    await appendUsage(entry({ budgetBasis: "legacy" }), env);
+    const summary = await summarizeUsage(ledgerPath(new Date("2026-11-19T12:00:00.000Z"), env));
+    expect(summary.turns).toBe(1);
+    expect(summary.input).toBe(100);
+  });
+
   test("a write failure is swallowed", async () => {
     const env = { XDG_STATE_HOME: "/dev/null/not-a-directory" };
     await expect(appendUsage(entry(), env)).resolves.toBeUndefined();

@@ -65,8 +65,28 @@ export interface UsageEntry {
   readonly imageCount?: number;
   /** Raw (decoded) bytes of those images. */
   readonly imageBytes?: number;
-  /** How the replay budget was derived. `legacy` is the fixed 120k/8k pair. */
+  /**
+   * Coarse legacy switch, kept so rows written before the token basis existed
+   * still read. `plan` covers every non-legacy basis; `basis` names which one.
+   */
   readonly budgetBasis?: "legacy" | "plan";
+  /**
+   * Which rule produced the replay budget: a valid host snapshot (`host`), the
+   * unmeasured class prior (`prior`), the fixed 120k/8k pair (`legacy`), or an
+   * explicit operator limit (`override`). Optional so old rows stay valid.
+   */
+  readonly basis?: "host" | "prior" | "legacy" | "override";
+  /**
+   * The pre-dispatch input estimate for this step, in tokens. A planning
+   * number, not a measurement: `input` is what the host billed, and neither is
+   * derived from `renderedChars`.
+   */
+  readonly estimatedInputTokens?: number;
+  /**
+   * The host's reported context high-water mark at admission, in tokens. It is
+   * the native session's context, never the sum of billed `input` calls.
+   */
+  readonly usedTokens?: number;
   /** Eviction level of the full-seed render; absent on delta steps (L4c). */
   readonly level?: number;
   /** Sparse loss ledger: one entry per turn that lost source bytes (P-25). */
