@@ -530,6 +530,45 @@ describe("L4b: truncated means loss, and the ledger names the turns that lost by
     );
   });
 
+  test("the ledger lists turns in turn order, not by size or by signature", () => {
+    // E14: the map promised turn order and nothing asserted it. Isolate each
+    // losing turn first, because the ledger's key is the turn signature, not
+    // its index. The two signatures are then expected in prompt order.
+    const oneTurn = (label: string, id: string) =>
+      asPrompt([user(label), call(id, "z".repeat(20)), result(id, "y".repeat(100)), user("newest")]);
+    const first = renderTranscriptDetailed(oneTurn("q0", "t0"), {
+      maxTotalChars: 120,
+      maxToolResultChars: 100,
+    });
+    const second = renderTranscriptDetailed(oneTurn("q1", "t1"), {
+      maxTotalChars: 120,
+      maxToolResultChars: 100,
+    });
+    const firstAction = (first.actions ?? [])[0];
+    const secondAction = (second.actions ?? [])[0];
+    if (firstAction === undefined || secondAction === undefined) {
+      throw new Error("the single-turn fixtures did not produce one action each");
+    }
+    expect(firstAction.turn).not.toBe(secondAction.turn);
+
+    const both = renderTranscriptDetailed(
+      asPrompt([
+        user("q0"),
+        call("t0", "z".repeat(20)),
+        result("t0", "y".repeat(100)),
+        user("q1"),
+        call("t1", "z".repeat(20)),
+        result("t1", "y".repeat(100)),
+        user("newest"),
+      ]),
+      { maxTotalChars: 200, maxToolResultChars: 100 },
+    );
+    expect(both.actions?.map((entry) => entry.turn)).toEqual([
+      firstAction.turn,
+      secondAction.turn,
+    ]);
+  });
+
   test("a kept transcript has no ledger entries", () => {
     const prompt = conversation([["a", "short body"]], "and a short question");
     const rendered = renderTranscriptDetailed(prompt, { maxTotalChars: 5_000 });
