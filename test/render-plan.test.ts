@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import fc from "fast-check";
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
-import { renderTranscriptDetailed, type TranscriptRender } from "../src/transcript.js";
+import {
+  MISSING_RESULT_SENTINEL,
+  renderTranscriptDetailed,
+  type TranscriptRender,
+} from "../src/transcript.js";
 import { clip, clipAtCodeUnits, fittedMarker, marker } from "../src/render-plan.js";
 
 /**
@@ -377,7 +381,10 @@ describe("T2: a call and its result are one unit", () => {
     const prompt = asPrompt([user("go"), call("t0"), assistant("waiting for the tool")]);
     const rendered = renderTranscriptDetailed(prompt, { maxTotalChars: 5_000 });
     expect(rendered.text).toContain('[TOOL_CALL id="t0" name="lookup" status="unknown"]');
-    expect(rendered.text).toContain("(no result was recorded for this call)");
+    // H1 / P-17: the input stays, and a stateful sentinel says which side is
+    // absent. The sentence still reads as unknown, never as "did not run".
+    expect(rendered.text).toContain(MISSING_RESULT_SENTINEL);
+    expect(rendered.text).toContain("{\"q\":\"t0\"}");
     expect(rendered.text).not.toContain("[TOOL_OUTPUT");
   });
 });

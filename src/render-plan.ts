@@ -22,10 +22,18 @@ export type Level = 0 | 1 | 2 | 3 | 4;
 
 export interface UnitRender {
   readonly text: string;
-  /** Characters of the unit's body this render dropped, before markup. */
+  /** Characters of the unit's body this render dropped, as the marker counts them. */
   readonly omitted: number;
   /** Role headers rewritten inside the rendered body; absent means zero. */
   readonly rewrites?: number;
+  /** Emitted source-body characters, after role rewriting and before markup. */
+  readonly keptChars: number;
+  /** Emitted `[truncated …]` characters. */
+  readonly markerChars: number;
+  /** Emitted adapter characters: envelope, reminder, separators, sentences. */
+  readonly framingChars: number;
+  /** Source-body characters this render dropped. */
+  readonly omittedBodyChars: number;
 }
 
 /**
@@ -39,6 +47,8 @@ export interface PlanUnit {
   readonly kind: "text" | "tool-call" | "tool-result" | "note";
   /** Body characters before any clip; what the unit would cost in full. */
   readonly bodyChars: number;
+  /** Renderable source characters: 0 for adapter notes and empty bodies. */
+  readonly sourceChars: number;
   readonly tool: boolean;
   read(limit: number): UnitRender;
   stub?(): UnitRender;
@@ -78,7 +88,23 @@ export interface PlanResult {
   readonly markers: number;
   readonly blockMarkers: number;
   readonly gapMarkers: number;
+  /**
+   * Characters omitted as the markers count them (wire length). Not the same
+   * quantity as `omittedBodyChars` when a body was role-rewritten.
+   */
   readonly charsOmitted: number;
+  /** Source-body characters dropped, summed across every unit. */
+  readonly omittedBodyChars: number;
+  /** Source-body characters before clipping, summed across every unit. */
+  readonly inputChars: number;
+  /** Emitted source-body characters, after role rewriting. */
+  readonly keptChars: number;
+  /** Emitted `[truncated …]` characters. */
+  readonly markerChars: number;
+  /** Emitted adapter characters, including all part separators. */
+  readonly framingChars: number;
+  /** Length of `parts.join("\n\n")`. */
+  readonly renderedChars: number;
   readonly blocksDropped: number;
   readonly toolBlocks: number;
   readonly headerRewrites: number;
@@ -149,13 +175,19 @@ function clipEnd(text: string, limit: number): number {
   }
 }
 
+/** The result of a clip: what survived and how much body it dropped. */
+export interface Clip {
+  readonly text: string;
+  readonly omitted: number;
+}
+
 /**
  * Clip to at most `limit` UTF-16 code units at a grapheme boundary. Clipping
  * cannot create a lone surrogate, but it can split a ZWJ emoji, a flag, or a
  * combining sequence: valid text that renders wrong and tokenizes differently.
  * The marker is reserved by the caller, so `limit` is pure body budget.
  */
-export function clip(text: string, limit: number): UnitRender {
+export function clip(text: string, limit: number): Clip {
   if (text.length <= limit) return { text, omitted: 0 };
   if (limit <= 0) return { text: "", omitted: text.length };
   const end = clipEnd(text, limit);
@@ -232,6 +264,10 @@ interface Selection {
   blockMarkers: number;
   gapMarkers: number;
   charsOmitted: number;
+  omittedBodyChars: number;
+  keptChars: number;
+  markerChars: number;
+  framingChars: number;
   blocksDropped: number;
   toolBlocks: number;
   headerRewrites: number;
@@ -342,19 +378,25 @@ function appendUnits(
   reader: Reader,
 ): void {
   let spanChars = 0;
+  let spanBody = 0;
   let spanOpen = false;
   const closeSpan = (): void => {
     if (!spanOpen) return;
     spanOpen = false;
-    selection.parts.push(rangeMarker(spanChars));
+    const text = rangeMarker(spanChars);
+    selection.parts.push(text);
     selection.blockMarkers += 1;
+    selection.markerChars += text.length;
     selection.charsOmitted += spanChars;
+    selection.omittedBodyChars += spanBody;
     spanChars = 0;
+    spanBody = 0;
   };
   for (const unit of units) {
     if (level === 3 && (unit.kind === "tool-call" || unit.kind === "tool-result" || unit.kind === "note")) {
       const whole = reader.read(unit, maxBody);
       spanChars += whole.text.length;
+      spanBody += unit.sourceChars;
       if (whole.text.length > 0) selection.blocksDropped += 1;
       spanOpen = true;
       continue;
@@ -366,7 +408,13 @@ function appendUnits(
     // result it costs more than the body it replaces. Paying that cost would
     // make the ladder degrade the transcript and still overflow.
     const rendered = stub !== undefined && whole !== undefined && stub.text.length < whole.text.length ? stub : (whole ?? reader.read(unit, limit));
-    if (rendered.text.length > 0) selection.parts.push(rendered.text);
+    if (rendered.text.length > 0) {
+      selection.parts.push(rendered.text);
+      selection.keptChars += rendered.keptChars;
+      selection.markerChars += rendered.markerChars;
+      selection.framingChars += rendered.framingChars;
+    }
+    selection.omittedBodyChars += rendered.omittedBodyChars;
     if (rendered.omitted > 0) {
       selection.blockMarkers += 1;
       selection.charsOmitted += rendered.omitted;
@@ -393,18 +441,28 @@ function buildLevel(
     blockMarkers: 0,
     gapMarkers: 0,
     charsOmitted: 0,
+    omittedBodyChars: 0,
+    keptChars: 0,
+    markerChars: 0,
+    framingChars: 0,
     blocksDropped: 0,
     toolBlocks: 0,
     headerRewrites: 0,
     budgetUnachievable: false,
   };
-  if (noteText.length > 0) selection.parts.push(noteText);
+  if (noteText.length > 0) {
+    selection.parts.push(noteText);
+    selection.framingChars += noteText.length;
+  }
   appendUnits(selection, layout.head, level, limit, maxBody, reader);
   if (layout.gapChars > 0) {
-    selection.parts.push(marker(layout.gapChars, "gap", layout.gapTurns));
+    const gapMarker = marker(layout.gapChars, "gap", layout.gapTurns);
+    selection.parts.push(gapMarker);
     selection.gapMarkers += 1;
+    selection.markerChars += gapMarker.length;
     selection.charsOmitted += layout.gapChars;
     for (const unit of layout.gap) {
+      selection.omittedBodyChars += unit.sourceChars;
       if (reader.read(unit, maxBody).text.length > 0) selection.blocksDropped += 1;
     }
   }
@@ -478,18 +536,20 @@ function droppedChars(
   kept: ReadonlySet<PlanUnit>,
   maxBody: number,
   reader: Reader,
-): { chars: number; blocks: number } {
+): { chars: number; body: number; blocks: number } {
   let chars = 0;
+  let body = 0;
   let blocks = 0;
   for (const turn of turns) {
     for (const unit of turn.units) {
       if (kept.has(unit)) continue;
       const whole = reader.read(unit, maxBody);
       chars += whole.text.length;
+      body += unit.sourceChars;
       if (whole.text.length > 0) blocks += 1;
     }
   }
-  return { chars, blocks };
+  return { chars, body, blocks };
 }
 
 function levelFourSelection(
@@ -518,9 +578,8 @@ function levelFourSelection(
     units
       .map((unit) => reader.read(unit, maxBody).text)
       .filter((text) => text.length > 0);
-  // H3: clip each unit, then join. Clipping the join would let one unit's
-  // excess consume another unit's room and would split a grapheme at a
-  // separator boundary.
+  // H3: clip each unit, then join. Clipping the join would hide which unit
+  // paid for the loss and would split a grapheme at a separator boundary.
   const newestTexts = textOf([...source]);
   const newestText = newestTexts.join("\n\n");
   const headUnits =
@@ -530,27 +589,41 @@ function levelFourSelection(
   const headTexts = textOf(headUnits);
   const headText = headTexts.join("\n\n");
 
-  /** Clip each text to a proportional share of `room`, then join. */
-  const clipTexts = (texts: readonly string[], room: number): { text: string; omitted: number } => {
+  const clipTexts = (
+    texts: readonly string[],
+    room: number,
+  ): { text: string; keptChars: number; framingChars: number; omitted: number } => {
     const total = texts.reduce((count, text) => count + text.length, 0);
     const separators = 2 * Math.max(0, texts.length - 1);
-    if (total + separators <= room || total === 0) {
-      return { text: texts.join("\n\n"), omitted: 0 };
-    }
-    const denominator = total + separators;
     const kept: string[] = [];
     let omitted = 0;
-    for (const text of texts) {
-      const share = Math.max(0, Math.floor((room * text.length) / denominator));
-      const clipped = clip(text, share);
-      omitted += clipped.omitted;
-      if (clipped.text.length > 0) kept.push(clipped.text);
+    if (total + separators <= room) {
+      kept.push(...texts);
+    } else if (total > 0) {
+      // Proportional shares, so one huge unit cannot take every other unit's
+      // room. Each unit is clipped on its own grapheme boundaries.
+      const denominator = total + separators;
+      for (const text of texts) {
+        const share = Math.max(0, Math.floor((room * text.length) / denominator));
+        const clipped = clip(text, share);
+        omitted += clipped.omitted;
+        if (clipped.text.length > 0) kept.push(clipped.text);
+      }
+    } else {
+      kept.push(...texts);
     }
-    return { text: kept.join("\n\n"), omitted };
+    return {
+      text: kept.join("\n\n"),
+      keptChars: kept.reduce((count, text) => count + text.length, 0),
+      framingChars: 2 * Math.max(0, kept.length - 1),
+      omitted,
+    };
   };
 
   const attempt = (includeHead: boolean): Selection | undefined => {
     const headPart = includeHead ? headText : "";
+    const headKept = headTexts.reduce((count, text) => count + text.length, 0);
+    const headFraming = 2 * Math.max(0, headTexts.length - 1);
     const reserved = headPart.length > 0 ? headPart.length + 2 : 0;
     const available = Math.max(0, budget - reserved);
     const keptSet = new Set([...source, ...(includeHead ? headUnits : [])]);
@@ -559,15 +632,34 @@ function levelFourSelection(
     // The notice's fitted length depends on what is kept, and what is kept
     // depends on the room the notice leaves. Reserve a notice first when loss
     // is certain, then iterate to the fixed point.
-    const fit = (roomForText: number): { kept: string; notice: string; omitted: number } => {
+    const fit = (
+      roomForText: number,
+    ): {
+      kept: string;
+      notice: string;
+      omitted: number;
+      omittedBody: number;
+      keptChars: number;
+      framingChars: number;
+    } => {
       const clipped = clipTexts(newestTexts, Math.max(0, roomForText));
+      // The marker claims wire characters — what the render would have shown —
+      // so it agrees with `charsOmitted`. Source-body loss is tracked
+      // separately as `omittedBody`, which is what `truncated` is defined on.
+      const omittedBody = dropped.body + clipped.omitted;
       const omitted = dropped.chars + clipped.omitted;
       // The two separator characters are only spent when there is retained text
       // to separate the notice from; a lone marker may use the whole budget.
-      const room =
-        available - clipped.text.length - (clipped.text.length > 0 ? 2 : 0);
+      const room = available - clipped.keptChars - (clipped.keptChars > 0 ? 2 : 0);
       const notice = omitted > 0 ? fittedMarker(omitted, "gap", Math.max(0, room), gapTurns) : "";
-      return { kept: clipped.text, notice, omitted };
+      return {
+        kept: clipped.text,
+        notice,
+        omitted,
+        omittedBody,
+        keptChars: clipped.keptChars,
+        framingChars: clipped.framingChars,
+      };
     };
     const certain = dropped.chars > 0 || newestText.length + 2 > available;
     if (
@@ -611,10 +703,18 @@ function levelFourSelection(
       // the text, so an empty notice (a cap too small to hold it) is not one.
       gapMarkers: state.notice.length > 0 ? 1 : 0,
       charsOmitted: state.omitted,
+      omittedBodyChars: state.omittedBody,
+      keptChars: (includeHead ? headKept : 0) + state.keptChars,
+      markerChars: state.notice.length,
+      // Inter-part separators are added once, by `planRender`, for every level.
+      framingChars: (includeHead ? headFraming : 0) + state.framingChars,
       blocksDropped: dropped.blocks,
       toolBlocks: 0,
       // Level 4 keeps only text units, so it can never emit a rewritten body.
       headerRewrites: 0,
+      // Loss with no room to disclose it. Keyed on wire loss, because adapter
+      // text dropped is still an undisclosed omission even though no source
+      // body was lost.
       budgetUnachievable: state.omitted > 0 && state.notice.length === 0,
     };
   };
@@ -672,6 +772,12 @@ export function planRender(input: PlanInput): PlanResult {
       blockMarkers: 0,
       gapMarkers: 0,
       charsOmitted: 0,
+      omittedBodyChars: 0,
+      inputChars: 0,
+      keptChars: 0,
+      markerChars: 0,
+      framingChars: 0,
+      renderedChars: 0,
       blocksDropped: 0,
       toolBlocks: 0,
       headerRewrites: 0,
@@ -749,6 +855,14 @@ export function planRender(input: PlanInput): PlanResult {
   }
 
   const { selection, anchor } = chosen;
+  // Every part is either a unit render (already decomposed) or a marker (the
+  // gap or a level-3 span). The `\n\n` between parts is adapter framing.
+  const framingChars = selection.framingChars + 2 * Math.max(0, selection.parts.length - 1);
+  const renderedChars = sizeOf(selection.parts);
+  let inputChars = 0;
+  for (const turn of turns) {
+    for (const unit of turn.units) inputChars += unit.sourceChars;
+  }
   return {
     parts: selection.parts,
     level: selection.level,
@@ -756,6 +870,12 @@ export function planRender(input: PlanInput): PlanResult {
     blockMarkers: selection.blockMarkers,
     gapMarkers: selection.gapMarkers,
     charsOmitted: selection.charsOmitted,
+    omittedBodyChars: selection.omittedBodyChars,
+    inputChars,
+    keptChars: selection.keptChars,
+    markerChars: selection.markerChars,
+    framingChars,
+    renderedChars,
     blocksDropped: selection.blocksDropped,
     toolBlocks: selection.toolBlocks,
     headerRewrites: selection.headerRewrites,

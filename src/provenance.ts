@@ -32,6 +32,8 @@ export interface RoleRewrite {
   readonly rewrites: number;
   /** Offsets in `text` where each replacement begins, ascending. */
   readonly positions: readonly number[];
+  /** Length change of each replacement, parallel to `positions`. */
+  readonly deltas: readonly number[];
 }
 
 const NO_REWRITE: readonly number[] = [];
@@ -103,9 +105,10 @@ function visibleChars(line: string): Visible[] {
  * line at the matched span, so a body is never re-serialized.
  */
 export function rewriteRoleHeaders(text: string): RoleRewrite {
-  if (!text.includes(":")) return { text, rewrites: 0, positions: NO_REWRITE };
+  if (!text.includes(":")) return { text, rewrites: 0, positions: NO_REWRITE, deltas: NO_REWRITE };
   let rewrites = 0;
   const positions: number[] = [];
+  const deltas: number[] = [];
   let offset = 0;
   const lines = text.split("\n");
   for (let index = 0; index < lines.length; index += 1) {
@@ -137,10 +140,11 @@ export function rewriteRoleHeaders(text: string): RoleRewrite {
     const rewritten = `${line.slice(0, start)}${ROLE_REPLACEMENT}${line.slice(colon)}`;
     lines[index] = rewritten;
     positions.push(offset + start);
+    deltas.push(ROLE_REPLACEMENT.length - (colon - start));
     rewrites += 1;
     offset += rewritten.length + 1;
   }
-  return { text: rewrites === 0 ? text : lines.join("\n"), rewrites, positions };
+  return { text: rewrites === 0 ? text : lines.join("\n"), rewrites, positions, deltas };
 }
 
 /**
