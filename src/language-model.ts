@@ -25,6 +25,7 @@ import {
 import { nativeHistoryEnabled } from "./flags.js";
 import { decideHistory, isToolOnlyRewrite } from "./history.js";
 import { recoverOutcomes } from "./journal.js";
+import { bounded, DEFAULT_ACK_DEADLINE_MS, isProvenUnsent } from "./session.js";
 import type { LiveSession, MuseSessionRegistry, ToolDefinition } from "./session-registry.js";
 import { toAIUsage } from "./session-registry.js";
 import {
@@ -492,33 +493,55 @@ export class MuseLanguageModel implements LanguageModelV3 {
       // tools working on the next turn 12/12.
       if (options.toolChoice?.type === "none") await this.closeCappedTurn(live);
       const running = live.hasActiveTurn ? live.activeTurnId : null;
+      // A steer that was delivered — acked, or ambiguous with a host that may
+      // have applied it — must not also start a turn. The running turn can end
+      // before the ack is read, and `hasActiveTurn` is then false for a message
+      // the host already holds. Only a proven-unsent refusal reopens this gate.
+      let startAllowed = true;
       if (running !== null) {
+        startAllowed = false;
         // OpenCode promotes input that arrives mid-turn as a steer. Dropping
         // it would lose the message, so inject it into the running turn.
         try {
-          await live.muse.steerTurn({
-            turnId: running,
-            ...(effort === undefined ? {} : { reasoningEffort: effort }),
-            message: {
-              content: [
-                ...(turn.text.length > 0 ? [{ type: "text" as const, text: turn.text }] : []),
-                ...turn.images.map((image) => ({
-                  type: "image" as const,
-                  mediaType: image.mediaType,
-                  data: image.data,
-                })),
-              ],
+          await live.muse.steerTurn(
+            {
+              turnId: running,
+              ...(effort === undefined ? {} : { reasoningEffort: effort }),
+              message: {
+                content: [
+                  ...(turn.text.length > 0 ? [{ type: "text" as const, text: turn.text }] : []),
+                  ...turn.images.map((image) => ({
+                    type: "image" as const,
+                    mediaType: image.mediaType,
+                    data: image.data,
+                  })),
+                ],
+              },
             },
-          });
+            signal,
+          );
           const probe = probeSeedIdentity();
           seedIdentityHash = probe.identity;
           seedBodyChars = probe.chars;
-        } catch {
-          // The turn ended before the steer landed; fall through to a new one.
-          live.setActiveTurn(false);
+        } catch (error) {
+          // Only a server-authored error is proof that the host judged this
+          // steer and applied nothing. A deadline, EOF, transport failure, or
+          // ack mismatch leaves the input ambiguous: it may already be in the
+          // running turn. Starting a turn now would deliver it twice, so that
+          // step fails instead and keeps the active turn it cannot disprove.
+          if (isProvenUnsent(error)) {
+            // Proven unsent: the targeted turn is gone, so the message still
+            // needs a turn of its own below.
+            startAllowed = true;
+            live.setActiveTurn(false);
+          } else if (!signal.aborted) {
+            throw error;
+          }
+          // On abort the cancel path owns the turn; this step must not start
+          // one either.
         }
       }
-      if (!live.hasActiveTurn) {
+      if (startAllowed && !live.hasActiveTurn) {
         // After a rewrite, a Muse compaction, or on a forked session the native
         // session cannot be trusted to match the prompt, so seed it with the
         // whole conversation, tool calls and results included.
@@ -790,12 +813,24 @@ export class MuseLanguageModel implements LanguageModelV3 {
    * makes the instruction a turn of its own; a failure here leaves the turn
    * active, and the caller falls back to steering, which is today's behaviour
    * rather than a new failure mode.
+   *
+   * The ack is a wait, not a fact. A host that accepted the interrupt and lost
+   * the ack still ends the turn, which the loop below observes; a host that
+   * answers nothing must not park the step. The same ack deadline as every
+   * other command bounds this wait, and a timeout leaves the turn active so
+   * the caller steers rather than starting a second turn.
    */
   private async closeCappedTurn(live: LiveSession): Promise<void> {
     const turnId = live.activeTurnId;
     if (!live.hasActiveTurn || turnId === null) return;
+    const deadline = live.muse.ackDeadlineMs ?? DEFAULT_ACK_DEADLINE_MS;
     try {
-      await live.muse.interruptTurn({ turnId });
+      await bounded(
+        live.muse.interruptTurn({ turnId }),
+        deadline,
+        undefined,
+        "turn/interrupt",
+      );
     } catch {
       return;
     }

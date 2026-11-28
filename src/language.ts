@@ -18,6 +18,8 @@ export interface LanguageSession extends HarnessSession {
   /** Native session id, used for resume and persistence. */
   readonly nativeSessionId: string;
   readonly contextUsage: ContextUsage | null;
+  /** The host's command-ack bound, when the adapter sets one. */
+  readonly ackDeadlineMs?: number;
   /**
    * The effective model a native turn's own completions reported, or null when
    * unreported, ambiguous, or unknown. Measured identity, never the alias.
@@ -30,8 +32,12 @@ export interface LanguageSession extends HarnessSession {
   /** The watchdog's close ladder, when a reopen must wait for it. */
   readonly hostEnding?: Promise<void>;
   setModel(model: string): Promise<void>;
-  /** The language path always steers; the optional contract member is required here. */
-  steerTurn(input: SteerTurnInput): Promise<void>;
+  /**
+   * The language path always steers; the optional contract member is required
+   * here. The signal ends this adapter's ack wait, not the host's work: a
+   * cancelled steer may still have been applied.
+   */
+  steerTurn(input: SteerTurnInput, signal?: AbortSignal): Promise<void>;
 }
 
 export interface LanguageOpenSessionInput extends OpenSessionInput {

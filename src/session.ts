@@ -224,14 +224,15 @@ export interface SessionHost {
 const WATCHDOG_INTERRUPT_BUDGET_MS = 2_000;
 
 /**
- * How long `turn/start` may go unanswered before the admission is unknown.
+ * How long a turn command may go unanswered before its admission is unknown.
  *
  * The wire sets no deadline of its own ("no local timeout", `connection.js`),
  * so without one a lost response parks the step forever. Thirty seconds is well
  * above any observed admission; nothing in the fixtures carries timing, so this
- * is a chosen bound rather than a measured one.
+ * is a chosen bound rather than a measured one. `turn/start`, `turn/steer`, and
+ * the capped-turn `turn/interrupt` all take it.
  */
-const DEFAULT_ACK_DEADLINE_MS = 30_000;
+export const DEFAULT_ACK_DEADLINE_MS = 30_000;
 
 /**
  * How many completed turns keep their served-model identity. The registry asks
@@ -248,7 +249,12 @@ const SERVED_MODEL_TURNS_KEPT = 64;
  * silence means. Its rejection is consumed by the `then` handler, so an
  * abandoned promise cannot raise an unhandled rejection later.
  */
-function bounded<T>(work: Promise<T>, ms: number, signal: AbortSignal | undefined): Promise<T> {
+export function bounded<T>(
+  work: Promise<T>,
+  ms: number,
+  signal: AbortSignal | undefined,
+  what = "turn/start",
+): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     let settled = false;
     const finish = (fn: () => void): void => {
@@ -258,9 +264,9 @@ function bounded<T>(work: Promise<T>, ms: number, signal: AbortSignal | undefine
       signal?.removeEventListener("abort", onAbort);
       fn();
     };
-    const onAbort = (): void => finish(() => reject(new Error("turn/start was cancelled")));
+    const onAbort = (): void => finish(() => reject(new Error(`${what} was cancelled`)));
     const timer = setTimeout(
-      () => finish(() => reject(new Error(`turn/start went unanswered for ${ms} ms`))),
+      () => finish(() => reject(new Error(`${what} went unanswered for ${ms} ms`))),
       ms,
     );
     timer.unref?.();
@@ -271,6 +277,18 @@ function bounded<T>(work: Promise<T>, ms: number, signal: AbortSignal | undefine
       (error) => finish(() => reject(error)),
     );
   });
+}
+
+/**
+ * True when a command failure is a server-authored refusal.
+ *
+ * `Connection.command` only rejects with `MspError` for a parsed error frame:
+ * the host received the command and judged it, so nothing was applied. A
+ * deadline, EOF, transport failure, or ack mismatch is some other error and
+ * proves nothing about whether the host executed the command.
+ */
+export function isProvenUnsent(error: unknown): error is MspError {
+  return error instanceof MspError;
 }
 
 function now(): string {
@@ -633,6 +651,11 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
   /** The native Muse session id, for resume and persistence. */
   get nativeSessionId(): string {
     return this.nativeId;
+  }
+
+  /** The host's command-ack bound, when it sets one. */
+  get ackDeadlineMs(): number | undefined {
+    return this.host.ackDeadlineMs;
   }
 
   /** Latest `session/contextUsage` for this session, if the host sent one. */
@@ -1179,7 +1202,7 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
     );
   }
 
-  async steerTurn(input: SteerTurnInput): Promise<void> {
+  async steerTurn(input: SteerTurnInput, signal?: AbortSignal): Promise<void> {
     this.assertOpen();
     const nativeTurnId = this.nativeTurnId(input.turnId);
     if (nativeTurnId === undefined) {
@@ -1189,14 +1212,26 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
         message: `Unknown turn ${input.turnId}`,
       });
     }
-    await this.host.connection.command(
+    // The ack is the only evidence that the steer was admitted, and the wire
+    // sets no deadline. Leaving it unbounded would park the step for the life
+    // of an open transport. The bound makes the silence a failure the caller
+    // can classify; it does not license a replay, because a timed-out steer
+    // may already carry the input.
+    const commandId = this.host.connection.mintCommandId();
+    await bounded(
+      this.host.connection.command(
+        "turn/steer",
+        {
+          sessionId: this.nativeId,
+          expectedTurnId: nativeTurnId,
+          ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+          input: toTurnInputParts(input.message),
+        },
+        { commandId },
+      ),
+      this.host.ackDeadlineMs ?? DEFAULT_ACK_DEADLINE_MS,
+      signal,
       "turn/steer",
-      {
-        sessionId: this.nativeId,
-        expectedTurnId: nativeTurnId,
-        ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
-        input: toTurnInputParts(input.message),
-      },
     );
   }
 
