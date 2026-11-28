@@ -245,3 +245,99 @@ describe("firstDivergence localizes a rewrite", () => {
     expect(firstDivergence(["a"], ["a"])).toBe(-1);
   });
 });
+
+/**
+ * B4: a duplicate tool id is only a duplicate when its content matches.
+ *
+ * The renderer (`buildTurns` in `transcript.ts`) drops an identical repeat and
+ * keeps a divergent one under `id~2`, `id~3`, … with a note, so the reader still
+ * sees both bodies. The chain has to do the same: otherwise two prompts that
+ * differ only in a duplicate's body reconcile as "same" and the delta leaves
+ * the native session holding the old content.
+ */
+const call = (id: string, input: unknown) => ({
+  role: "assistant",
+  content: [{ type: "tool-call", toolCallId: id, toolName: "lookup", input }],
+});
+const result = (id: string, value: string) => ({
+  role: "tool",
+  content: [
+    { type: "tool-result", toolCallId: id, toolName: "lookup", output: { type: "text", value } },
+  ],
+});
+
+describe("divergent duplicate tool ids change the chain", () => {
+  const duplicateResult = (second: string) =>
+    asPrompt([user("compare"), call("t1", { q: 1 }), result("t1", "one"), call("t1", { q: 1 }), result("t1", second)]);
+
+  test("a divergent duplicate result diverges at its position", () => {
+    const before = fingerprintTranscript(duplicateResult("two"));
+    const after = fingerprintTranscript(duplicateResult("three"));
+    expect(before).not.toEqual(after);
+    expect(firstDivergence(before, after)).toBeGreaterThanOrEqual(0);
+    expect(reconcileTranscript(before, after, [], duplicateResult("three"))).toBe("diverged");
+  });
+
+  test("a divergent duplicate call diverges at its position", () => {
+    const build = (secondInput: number) =>
+      asPrompt([user("compare"), call("t1", { q: 1 }), result("t1", "one"), call("t1", { q: secondInput }), result("t1", "one")]);
+    const before = fingerprintTranscript(build(2));
+    const after = fingerprintTranscript(build(3));
+    expect(before).not.toEqual(after);
+    expect(firstDivergence(before, after)).toBeGreaterThanOrEqual(0);
+    expect(reconcileTranscript(before, after, [], build(3))).toBe("diverged");
+  });
+
+  test("an identical duplicate result is still deduped", () => {
+    const once = asPrompt([user("compare"), call("t1", { q: 1 }), result("t1", "one")]);
+    const twice = asPrompt([user("compare"), call("t1", { q: 1 }), result("t1", "one"), call("t1", { q: 1 }), result("t1", "one")]);
+    const single = fingerprintTranscript(once);
+    const repeated = fingerprintTranscript(twice);
+    expect(repeated).toEqual(single);
+    expect(reconcileTranscript(single, repeated, [], twice)).toBe("same");
+  });
+
+  test("an identical duplicate call is still deduped", () => {
+    const once = asPrompt([user("compare"), call("t1", { q: 1 })]);
+    const twice = asPrompt([user("compare"), call("t1", { q: 1 }), call("t1", { q: 1 })]);
+    const single = fingerprintTranscript(once);
+    const repeated = fingerprintTranscript(twice);
+    expect(repeated).toEqual(single);
+    expect(reconcileTranscript(single, repeated, [], twice)).toBe("same");
+  });
+
+  test("three divergent occurrences alias deterministically as t1, t1~2, t1~3", () => {
+    const build = () =>
+      asPrompt([
+        user("compare"),
+        call("t1", { q: 1 }),
+        result("t1", "one"),
+        call("t1", { q: 2 }),
+        result("t1", "two"),
+        call("t1", { q: 3 }),
+        result("t1", "three"),
+      ]);
+    const entries = fingerprintTranscript(build()).filter(
+      (entry) => entry.startsWith("tool-call:") || entry.startsWith("tool-result:"),
+    );
+    const ids = entries.map((entry) => entry.split(":")[1]);
+    expect(ids).toEqual(["t1", "t1", "t1~2", "t1~2", "t1~3", "t1~3"]);
+    // Same prompt, same chain: alias numbering cannot depend on run state.
+    expect(fingerprintTranscript(build())).toEqual(fingerprintTranscript(build()));
+  });
+
+  test("a prompt with unique ids keeps the same entries, order, and format", () => {
+    const prompt = asPrompt([
+      user("look it up"),
+      call("t1", { q: 1 }),
+      result("t1", "one"),
+      assistant("done"),
+    ]);
+    expect(fingerprintTranscript(prompt)).toEqual([
+      "9903482eaa382b6d2c7d05f860072e0f4e458f1c098d502964c5f3e92e056d2a",
+      "tool-call:t1:lookup:6ae0f660046dadcf5fe8462c0e00a062db4c8d67be82f4098c5ea4208d19b076",
+      "tool-result:t1:lookup:ok:7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed",
+      "a27456caca9c1e08f40a10447e67388c0324629285a0b12a0a863c309b978e2b",
+    ]);
+  });
+});

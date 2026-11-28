@@ -99,21 +99,48 @@ function fileSignature(part: Record<string, unknown>): string | undefined {
  *
  * A text-only message contributes one role+content entry, as before. Every tool
  * call and result contributes its own entry at that message's position, keyed
- * by call id and content hash. Repeated ids count once, matching the renderer.
+ * by call id and content hash.
+ *
+ * Repeated ids follow the renderer's rule (`buildTurns` in `transcript.ts`): an
+ * identical repeat is dropped, a divergent repeat is kept under a deterministic
+ * alias (`id~2`, `id~3`, …). Tracking bare membership here instead would let the
+ * chain say "same" while the renderer keeps a body the native session never
+ * saw, so the delta would carry stale content. Prompts that contain divergent
+ * duplicate ids therefore fingerprint differently (and may reseed once) after
+ * this fix; that is the intended correction, not a regression.
  */
 export function fingerprintTranscript(prompt: LanguageModelV3Prompt): string[] {
   const fingerprints: string[] = [];
-  const seenCalls = new Set<string>();
-  const seenResults = new Set<string>();
+  const seenCalls = new Map<string, string>();
+  const seenResults = new Map<string, string>();
+
+  /** The renderer's alias rule: first free `id~N`, starting at 2. */
+  const aliasId = (id: string, seen: Map<string, string>): string => {
+    for (let index = 2; ; index += 1) {
+      const candidate = `${id}~${index}`;
+      if (!seen.has(candidate)) return candidate;
+    }
+  };
 
   const pushResult = (part: Record<string, unknown>): void => {
-    const id = typeof part.toolCallId === "string" ? part.toolCallId : "";
-    if (id.length > 0 && seenResults.has(id)) return;
-    if (id.length > 0) seenResults.add(id);
+    const rawId = typeof part.toolCallId === "string" ? part.toolCallId : "";
     const name = typeof part.toolName === "string" ? part.toolName : "";
     const output = part.output as LanguageModelV3ToolResultOutput | undefined;
     const status = toolResultStatus(output);
-    fingerprints.push(`tool-result:${id}:${name}:${status}:${sha256(toolResultText(output))}`);
+    const text = toolResultText(output);
+    let id = rawId;
+    if (rawId.length > 0) {
+      const prior = seenResults.get(rawId);
+      if (prior !== undefined) {
+        const signature = `${status}\u0000${text}`;
+        if (prior === signature) return;
+        id = aliasId(rawId, seenResults);
+        seenResults.set(id, signature);
+      } else {
+        seenResults.set(rawId, `${status}\u0000${text}`);
+      }
+    }
+    fingerprints.push(`tool-result:${id}:${name}:${status}:${sha256(text)}`);
   };
 
   for (const message of prompt) {
@@ -149,11 +176,21 @@ export function fingerprintTranscript(prompt: LanguageModelV3Prompt): string[] {
       if (typeof part !== "object" || part === null) continue;
       const record = part as unknown as Record<string, unknown>;
       if (record.type === "tool-call") {
-        const id = typeof record.toolCallId === "string" ? record.toolCallId : "";
-        if (id.length > 0 && seenCalls.has(id)) continue;
-        if (id.length > 0) seenCalls.add(id);
+        const rawId = typeof record.toolCallId === "string" ? record.toolCallId : "";
         const name = typeof record.toolName === "string" ? record.toolName : "";
-        fingerprints.push(`tool-call:${id}:${name}:${sha256(toolCallInputText(record.input))}`);
+        const inputText = toolCallInputText(record.input);
+        let id = rawId;
+        if (rawId.length > 0) {
+          const prior = seenCalls.get(rawId);
+          if (prior !== undefined) {
+            if (prior === inputText) continue;
+            id = aliasId(rawId, seenCalls);
+            seenCalls.set(id, inputText);
+          } else {
+            seenCalls.set(rawId, inputText);
+          }
+        }
+        fingerprints.push(`tool-call:${id}:${name}:${sha256(inputText)}`);
         continue;
       }
       if (record.type === "tool-result") pushResult(record);
