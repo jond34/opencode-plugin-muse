@@ -816,6 +816,7 @@ export class MuseLanguageModel implements LanguageModelV3 {
   ): Promise<LanguageModelV3StreamResult> {
     const started = Date.now();
     const content: Array<{ type: "text"; text: string }> = [];
+    let skipped = 0;
     for (const message of options.prompt) {
       if (message.role !== "system" && message.role !== "user") continue;
       if (typeof message.content === "string") {
@@ -824,7 +825,19 @@ export class MuseLanguageModel implements LanguageModelV3 {
       }
       for (const part of message.content) {
         if (part.type === "text") content.push({ type: "text", text: part.text });
+        else skipped += 1;
       }
+    }
+    // A utility request carries text only, so an image or file in the prompt is
+    // lost before the model sees it. Name the loss once, in bounds: no bytes,
+    // no filename, no claim that the media was read or can be recovered from
+    // this request. The count is capped so repeated parts cannot grow the text.
+    if (skipped > 0) {
+      const shown = skipped > 99 ? "99+" : String(skipped);
+      content.push({
+        type: "text",
+        text: `[omitted: ${shown} attachment${skipped === 1 ? "" : "s"} not included in this request.]`,
+      });
     }
     void kind;
 
