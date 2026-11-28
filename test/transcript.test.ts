@@ -310,7 +310,10 @@ describe("renderTranscript", () => {
       quantity: "1,200 chars",
       recovery: TOOL_RESULT_RECOVERY,
     });
-    expect(stub).toContain("is in this session");
+    expect(stub).toContain("is not in this context");
+    // P-14b: the old sentence pointed at the session, where the model cannot
+    // search; the stub must not send it looking there.
+    expect(stub).not.toContain("is in this session");
     expect(stub).toContain("runs the tool again");
     expect(stub).toContain("rather than replaying");
     // The false recovery path the stub used to name (P-14).

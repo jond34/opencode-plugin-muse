@@ -419,12 +419,14 @@ function toolCallUnit(id: string, name: string, body: string, missing = false): 
 }
 
 /**
- * P-14: what a stubbed tool result says about getting it back. Re-issuing the
- * call is a new execution with possible side effects, not a replay of the
- * recorded result. The session holds the output; the tool does not.
+ * P-14b: what a stubbed tool result says about getting it back. The output is
+ * absent from this context, not from the session; saying it is "in this
+ * session" invites a search the model cannot perform. Re-issuing the call is a
+ * new execution with possible side effects, not a replay of the recorded
+ * result.
  */
 export const TOOL_RESULT_RECOVERY =
-  "the full output is in this session; re-issuing the call runs the tool again rather than replaying the recorded result";
+  "the full output is not in this context; re-issuing the call runs the tool again rather than replaying the recorded result";
 
 function toolResultUnit(id: string, name: string, status: string, body: string): PendingUnit {
   const label = name.length > 0 ? name : "a tool call";
@@ -489,8 +491,8 @@ function toolResultUnit(id: string, name: string, status: string, body: string):
         kind: "tool result",
         name: label,
         quantity: `${body.length} chars`,
-        // P-14: re-issuing is a new execution, not a replay. The session holds
-        // the output; the tool does not.
+        // P-14b: re-issuing is a new execution, not a replay. The output is
+        // outside this context; the tool result is not a replay of it.
         recovery: TOOL_RESULT_RECOVERY,
       });
       return accounting(
