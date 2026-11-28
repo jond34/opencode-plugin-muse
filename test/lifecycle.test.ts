@@ -2198,7 +2198,16 @@ describe("ledger rows", () => {
     } as never);
   }
 
-  /** The last row the run wrote; the append is fire-and-forget, so poll. */
+  /**
+   * The last usage row the run wrote; the append is fire-and-forget, so poll.
+   *
+   * The file takes two kinds of row: usage rows (one per step, with a boolean
+   * `truncated`) and `history` rows for pressure and reseeds. Both writes are
+   * fire-and-forget, so a history row can land after the usage row it followed
+   * and become the last line. Selecting by `truncated` is how a caller asks for
+   * the usage row it is actually testing; taking the last line would make the
+   * assertion depend on append scheduling.
+   */
   async function lastRow(directory: string): Promise<Record<string, unknown>> {
     const file = join(
       directory,
@@ -2207,8 +2216,12 @@ describe("ledger rows", () => {
     );
     for (let attempt = 0; attempt < 100; attempt += 1) {
       try {
-        const lines = (await readFile(file, "utf8")).split("\n").filter((line) => line.trim());
-        if (lines.length > 0) return JSON.parse(lines.at(-1)!) as Record<string, unknown>;
+        const rows = (await readFile(file, "utf8"))
+          .split("\n")
+          .filter((line) => line.trim())
+          .map((line) => JSON.parse(line) as Record<string, unknown>)
+          .filter((row) => typeof row.truncated === "boolean");
+        if (rows.length > 0) return rows.at(-1)!;
       } catch {
         // Not written yet.
       }
