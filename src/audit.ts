@@ -1,0 +1,81 @@
+import type { TranscriptRender } from "./transcript.js";
+
+/**
+ * What a failed audit check means: the render's own accounting disagrees with
+ * the bytes it emitted, or two fields that must move together did not.
+ *
+ * This is arithmetic, not truth. It cannot tell whether the text says what the
+ * prompt said, whether a marker is legible, or whether the model saw the loss;
+ * it can only tell whether the record of the loss adds up.
+ */
+export interface AuditResult {
+  readonly ok: boolean;
+  readonly failures: string[];
+}
+
+/**
+ * Check a finished render against the identities it is supposed to satisfy.
+ *
+ * Every check is a comparison between fields of the same render, so a caller
+ * cannot pass by supplying an expected value: a wrong counter fails here even
+ * when the text is right, and right counters cannot excuse an unmarked loss.
+ * Checks run in a fixed order and all failures are collected; the first one is
+ * the most structural, so a caller that logs only the first still logs the
+ * cause rather than a symptom.
+ *
+ * `truncated` is checked against loss (`omittedBodyChars`, `turnsOmitted`), not
+ * against markers: a loss that fit no room for a marker is still a loss, and a
+ * marker emitted for nothing is not. The renderer does not satisfy this check
+ * until L4b; until then `audit()` reports the stale definition rather than
+ * hiding it.
+ */
+export function audit(render: TranscriptRender): AuditResult {
+  const failures: string[] = [];
+
+  if (render.renderedChars !== render.text.length) {
+    failures.push(
+      `renderedChars ${render.renderedChars} !== text.length ${render.text.length}`,
+    );
+  }
+
+  const accounted = render.keptChars + render.markerChars + render.framingChars;
+  if (render.renderedChars !== accounted) {
+    failures.push(
+      `renderedChars ${render.renderedChars} !== keptChars + markerChars + framingChars ${accounted}`,
+    );
+  }
+
+  if (render.inputChars !== render.keptChars + render.omittedBodyChars) {
+    failures.push(
+      `inputChars ${render.inputChars} !== keptChars ${render.keptChars} + omittedBodyChars ${render.omittedBodyChars}`,
+    );
+  }
+
+  const lost = render.omittedBodyChars > 0 || render.turnsOmitted > 0;
+  if (render.truncated !== lost) {
+    failures.push(
+      `truncated ${render.truncated} !== loss (omittedBodyChars ${render.omittedBodyChars}, turnsOmitted ${render.turnsOmitted})`,
+    );
+  }
+
+  if (render.markers !== render.blockMarkers + render.gapMarkers) {
+    failures.push(
+      `markers ${render.markers} !== blockMarkers ${render.blockMarkers} + gapMarkers ${render.gapMarkers}`,
+    );
+  }
+
+  if (render.markers > 0 && render.markerChars === 0) {
+    failures.push(`markers ${render.markers} but markerChars is 0`);
+  }
+  if (render.markers === 0 && render.markerChars > 0) {
+    failures.push(`markerChars ${render.markerChars} but markers is 0`);
+  }
+
+  if (render.budgetUnachievable === true && render.markers > 0) {
+    failures.push(
+      `budgetUnachievable with markers ${render.markers}: a loss that fit a marker was not starved`,
+    );
+  }
+
+  return { ok: failures.length === 0, failures };
+}
