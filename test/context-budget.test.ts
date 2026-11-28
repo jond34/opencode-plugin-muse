@@ -12,6 +12,7 @@ import {
   planBudget,
   PRIOR_CHARS_PER_TOKEN,
   priorTokens,
+  type BudgetSnapshot,
   type CacheShareStep,
 } from "../src/context-budget.js";
 import type { MuseNotification, NotificationSink } from "../src/host.js";
@@ -890,5 +891,300 @@ describe("served-model attribution on the request path", () => {
     const rows = await waitForRows(env, 2);
     expect(rows[1]?.prefixKey).toMatchObject({ modelServed: null });
     expect(rows[1]).toMatchObject({ ratio: CACHE_SHARE_PRIOR, ratioSource: "prior" });
+  });
+});
+
+// --------------------------------------------- T18 boundary guards (E11 review)
+
+describe("T18 boundary guards", () => {
+  describe("cache epoch identity", () => {
+    const epochBase = {
+      modelServed: "muse-spark-1.3",
+      toolsHash: "tools",
+      systemHash: "system",
+      preambleHash: "preamble",
+      endpointShape: "chat",
+      hostedTool: false,
+    } as const;
+
+    test("every prefix layer contributes to the epoch", () => {
+      const base = cacheEpochOf(epochBase);
+      expect(base).not.toBeNull();
+      expect(base).toBe(
+        ["muse-spark-1.3", "tools", "system", "preamble", "chat", "local"].join("\u0000"),
+      );
+      // Omitted optional layers keep their named placeholders, and the
+      // separator itself is part of the key: concatenation would let adjacent
+      // fields collide.
+      expect(
+        cacheEpochOf({
+          modelServed: "muse-spark-1.3",
+          toolsHash: "tools",
+          systemHash: null,
+          preambleHash: null,
+        }),
+      ).toBe(["muse-spark-1.3", "tools", "-", "-", "unknown", "local"].join("\u0000"));
+      const variants = [
+        { ...epochBase, modelServed: "muse-spark-2" },
+        { ...epochBase, toolsHash: "tools-2" },
+        { ...epochBase, systemHash: "system-2" },
+        { ...epochBase, preambleHash: "preamble-2" },
+        { ...epochBase, endpointShape: "responses" },
+        { ...epochBase, hostedTool: true },
+      ];
+      for (const variant of variants) {
+        expect(cacheEpochOf(variant)).not.toBe(base);
+      }
+      expect(cacheEpochOf({ ...epochBase, systemHash: null })).not.toBe(base);
+      expect(cacheEpochOf({ ...epochBase, preambleHash: null })).not.toBe(base);
+    });
+
+    test("two different hashes never share an epoch", () => {
+      // `?? "-"` rewritten as `&& "-"` maps every non-empty hash to "-", so
+      // distinct system or preamble versions would blend into one estimate.
+      expect(cacheEpochOf({ ...epochBase, systemHash: "a" })).not.toBe(
+        cacheEpochOf({ ...epochBase, systemHash: "b" }),
+      );
+      expect(cacheEpochOf({ ...epochBase, preambleHash: "a" })).not.toBe(
+        cacheEpochOf({ ...epochBase, preambleHash: "b" }),
+      );
+      expect(cacheEpochOf({ ...epochBase, endpointShape: "a" })).not.toBe(
+        cacheEpochOf({ ...epochBase, endpointShape: "b" }),
+      );
+      // An emptied key array ("[]") would make every model share one epoch.
+      expect(cacheEpochOf({ ...epochBase, modelServed: "m1" })).not.toBe(
+        cacheEpochOf({ ...epochBase, modelServed: "m2" }),
+      );
+      // A hosted-tool flag collapsed to a constant would merge the two shapes.
+      // Assert the segment by name: a flipped predicate still keeps the two
+      // values different, so inequality alone cannot catch `===` → `!==`.
+      const hostedSegment = (hostedTool: boolean | undefined): string =>
+        cacheEpochOf({ ...epochBase, hostedTool })!.split("\u0000").at(-1)!;
+      expect(hostedSegment(false)).toBe("local");
+      expect(hostedSegment(undefined)).toBe("local");
+      expect(hostedSegment(true)).toBe("hosted");
+    });
+  });
+
+  describe("snapshot validation", () => {
+    test("an omitted snapshot is absent, not a crash", () => {
+      const plan = planBudget({ limits: limits(200_000, 8_192), deltaChars: 0 });
+      expect(plan.snapshotStatus).toBe("absent");
+      expect(plan.basis).toBe("prior");
+      expect(legacyBudgetPlan().snapshotStatus).toBe("absent");
+    });
+
+    test("out-of-range and non-finite readings are rejected", () => {
+      const cases = [
+        { usedTokens: 0, windowTokens: 0, reason: "out-of-range" },
+        { usedTokens: 10, windowTokens: 0, reason: "out-of-range" },
+        { usedTokens: -1, windowTokens: 1_000, reason: "out-of-range" },
+        { usedTokens: 1_001, windowTokens: 1_000, reason: "out-of-range" },
+        { usedTokens: Number.NaN, windowTokens: 1_000, reason: "non-finite" },
+        { usedTokens: 10, windowTokens: Number.POSITIVE_INFINITY, reason: "non-finite" },
+      ] as const;
+      for (const sample of cases) {
+        const plan = planBudget({
+          limits: limits(200_000, 8_192),
+          snapshot: sample,
+          deltaChars: 0,
+        });
+        expect(plan.snapshotStatus).toBe("rejected");
+        expect(plan.snapshotReason).toBe(sample.reason);
+        expect(Object.hasOwn(plan, "usedTokens")).toBe(false);
+      }
+    });
+
+    test("a zero-used reading is valid, and non-numeric counters are incomplete", () => {
+      const zero = planBudget({
+        limits: limits(200_000, 8_192),
+        snapshot: { usedTokens: 0, windowTokens: 1_000 },
+        deltaChars: 0,
+      });
+      expect(zero.snapshotStatus).toBe("used");
+      expect(zero.usedTokens).toBe(0);
+
+      const nonNumeric = planBudget({
+        limits: limits(200_000, 8_192),
+        snapshot: { usedTokens: "10", windowTokens: 1_000 } as unknown as BudgetSnapshot,
+        deltaChars: 0,
+      });
+      expect(nonNumeric.snapshotStatus).toBe("rejected");
+      expect(nonNumeric.snapshotReason).toBe("incomplete");
+    });
+
+    test("used === window is a real full reading, not out of range", () => {
+      const plan = planBudget({
+        limits: limits(200_000, 8_192),
+        snapshot: { usedTokens: 1_000, windowTokens: 1_000 },
+        deltaChars: 0,
+      });
+      expect(plan.snapshotStatus).toBe("used");
+      expect(plan.usedTokens).toBe(1_000);
+      expect(plan.windowTokens).toBe(1_000);
+    });
+
+    test("an absent reading omits optional result keys", () => {
+      const plan = planBudget({
+        limits: limits(200_000, 8_192),
+        snapshot: null,
+        deltaChars: 0,
+      });
+      expect(plan.snapshotStatus).toBe("absent");
+      expect(Object.hasOwn(plan, "usedTokens")).toBe(false);
+      expect(Object.hasOwn(plan, "snapshotReason")).toBe(false);
+    });
+  });
+
+  describe("admission arithmetic", () => {
+    test("an exact fit is admitted", () => {
+      const plan = planBudget({
+        limits: limits(10_000, 10_000),
+        snapshot: { usedTokens: 0, windowTokens: 10_000 },
+        deltaChars: 0,
+      });
+      expect(plan.basis).toBe("host");
+      expect(plan.admitted).toBe(true);
+    });
+
+    test("a zero output reserve is refused on a measured basis", () => {
+      const plan = planBudget({
+        limits: limits(10_000, 0),
+        snapshot: { usedTokens: 0, windowTokens: 10_000 },
+        deltaChars: 0,
+      });
+      expect(plan.basis).toBe("host");
+      expect(plan.admitted).toBe(false);
+    });
+
+    test("the legacy basis stays admitted even when the reserve would not fit", () => {
+      const plan = planBudget({
+        limits: limits(FALLBACK_CONTEXT_LIMIT, FALLBACK_OUTPUT_LIMIT, "fallback"),
+        snapshot: null,
+        deltaChars: 480_000,
+      });
+      expect(plan.basis).toBe("legacy");
+      expect(plan.admitted).toBe(true);
+    });
+
+    test("an override window wins over the host snapshot window", () => {
+      const plan = planBudget({
+        limits: limits(50_000, 8_192, "override"),
+        snapshot: { usedTokens: 1_000, windowTokens: 100_000 },
+        deltaChars: 0,
+      });
+      expect(plan.basis).toBe("override");
+      expect(plan.windowTokens).toBe(50_000);
+    });
+  });
+
+  describe("cache-share evidence boundaries", () => {
+    test("a 100 % cache hit is a usable sample", () => {
+      const estimate = calibrateCacheShare(
+        [],
+        shareStep({ step: 2, input: 1_000, cached: 1_000 }),
+      );
+      expect(estimate.ratioSource).toBe("seed");
+      expect(estimate.samples).toBe(1);
+      expect(estimate.ratio).toBe(0.95);
+    });
+
+    test("a kind-less step is admissible", () => {
+      const kindless: CacheShareStep = {
+        sessionID: "s",
+        step: 2,
+        input: 1_000,
+        cached: 900,
+        seed: "full",
+        modelServed: "muse-spark-1.3",
+        epoch: EPOCH_A,
+      };
+      const estimate = calibrateCacheShare([], kindless);
+      expect(estimate.ratioSource).toBe("seed");
+      expect(estimate.samples).toBe(1);
+    });
+
+    test("an empty session id or non-finite step is not a sample", () => {
+      for (const overrides of [
+        { sessionID: "" },
+        { step: Number.NaN },
+        { step: Number.POSITIVE_INFINITY },
+      ]) {
+        const estimate = calibrateCacheShare([], shareStep({ step: 2, ...overrides }));
+        expect(estimate.ratioSource).toBe("prior");
+        expect(estimate.samples).toBe(0);
+        expect(estimate.mass).toBe(0);
+      }
+    });
+
+    test("an epoch transition inside history resets instead of blending", () => {
+      const first = shareStep({ step: 1, input: 1_000, cached: 900, epoch: EPOCH_A });
+      const second = shareStep({
+        step: 2,
+        input: 1_000,
+        cached: 500,
+        epoch: EPOCH_B,
+        modelServed: "muse-spark-2",
+      });
+      const target = shareStep({
+        step: 3,
+        input: 9_000,
+        cached: 5_400,
+        epoch: EPOCH_B,
+        modelServed: "muse-spark-2",
+      });
+      const estimate = calibrateCacheShare([first, second], target);
+      expect(estimate.samples).toBe(2);
+      expect(estimate.mass).toBe(9_750);
+      expect(estimate.ratioSource).toBe("ewma");
+    });
+
+    test("two unusable step identities are not one dedup slot", () => {
+      // A row with no usable (session, step) identity is skipped as a sample,
+      // but its epoch still seeds or resets the fold. Giving every such row the
+      // same key would silently drop the reset from the second one.
+      const first = shareStep({ step: 1, input: 1_000, cached: 900, epoch: EPOCH_A });
+      const unkeyedA = { ...shareStep({ step: 5, epoch: EPOCH_A }), sessionID: "" };
+      const unkeyedB = { ...shareStep({ step: 5, epoch: EPOCH_B }), sessionID: "" };
+      const target = shareStep({ step: 6, input: 1_000, cached: 500, epoch: EPOCH_A });
+      const estimate = calibrateCacheShare([first, unkeyedA, unkeyedB], target);
+      expect(estimate.samples).toBe(1);
+      expect(estimate.mass).toBe(1_000);
+      expect(estimate.ratio).toBe(0.5);
+      expect(estimate.ratioSource).toBe("seed");
+    });
+
+    test("only a primary full seed with unusable counters resets the fold", () => {
+      const seed = shareStep({ step: 1, input: 1_000, cached: 900 });
+      const target = shareStep({ step: 3, input: 9_000, cached: 5_400 });
+      const skipped = [
+        shareStep({ step: 2, input: 0, cached: 0, kind: "primary", seed: "delta" }),
+        shareStep({ step: 2, input: 0, cached: 0, kind: "delta", seed: "full" }),
+      ];
+      for (const row of skipped) {
+        const estimate = calibrateCacheShare([seed, row], target);
+        expect(estimate.samples).toBe(2);
+        expect(estimate.mass).toBe(9_750);
+      }
+    });
+
+    test("negative zero and non-finite character counts are not token budgets", () => {
+      expect(Object.is(priorTokens(-0), -0)).toBe(false);
+      expect(Object.is(priorTokens(-1), 0)).toBe(true);
+      expect(priorTokens(Number.POSITIVE_INFINITY)).toBe(0);
+      expect(priorTokens(Number.NaN)).toBe(0);
+    });
+
+    test("negative, negative-zero, and non-finite image counts clamp to zero", () => {
+      for (const imageTokens of [-1, -0, Number.POSITIVE_INFINITY, Number.NaN]) {
+        const plan = planBudget({
+          limits: limits(200_000, 8_192),
+          snapshot: { usedTokens: 0, windowTokens: 200_000 },
+          deltaChars: 0,
+          imageTokens,
+        });
+        expect(Object.is(plan.imageTokens, 0)).toBe(true);
+      }
+    });
   });
 });
