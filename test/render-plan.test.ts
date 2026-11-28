@@ -622,6 +622,10 @@ describe("L4b: truncated means loss, and the ledger names the turns that lost by
     expect(rendered.turnsOmitted).toBeGreaterThan(0);
     expect(rendered.truncated).toBe(true);
     expect(rendered.actions).toEqual([]);
+    // Each dropped turn carried three non-empty blocks (user text, call,
+    // result), so the provenance count is pinned at the producer, not only
+    // passed through the ledger.
+    expect(rendered.blocksDropped).toBe(rendered.turnsOmitted * 3);
   });
 
   test("clipped units in one turn merge into one entry", () => {

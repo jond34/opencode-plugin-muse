@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import fc from "fast-check";
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
 import { audit } from "../src/audit.js";
 import { renderTranscriptDetailed, type TranscriptRender } from "../src/transcript.js";
@@ -84,7 +85,6 @@ describe("audit", () => {
       ["renderedChars", { ...clean(), text: "hello!" }],
       ["renderedChars != parts", { ...clean(), framingChars: 1 }],
       ["inputChars", { ...lossy(), omittedBodyChars: 4 }],
-      ["truncated", { ...lossy(), truncated: false }],
       ["markers", { ...lossy(), gapMarkers: 1 }],
       ["markers but markerChars", { ...clean(), markers: 1, blockMarkers: 1 }],
       [
@@ -98,6 +98,16 @@ describe("audit", () => {
       expect({ name, ok: result.ok }).toEqual({ name, ok: false });
       expect({ name, count: result.failures.length }).toEqual({ name, count: 1 });
     }
+  });
+
+  test("clearing truncated on a lossy render fails both identities it breaks", () => {
+    const result = audit({ ...lossy(), truncated: false });
+    expect(result.ok).toBe(false);
+    expect(result.failures).toHaveLength(2);
+    expect(result.failures.some((failure) => failure.startsWith("truncated false"))).toBe(true);
+    expect(
+      result.failures.some((failure) => failure.startsWith("charsOmitted 3 without loss")),
+    ).toBe(true);
   });
 
   test("failures are ordered from the most structural to the least", () => {
@@ -154,6 +164,56 @@ describe("audit", () => {
       expect({ cap, ...audit(render) }).toEqual({ cap, ok: true, failures: [] });
     }
   });
+
+  /**
+   * E9: a counter is a count. A negative, fractional, NaN or infinite value is
+   * not a number the renderer can have produced, and a header that summarizes a
+   * render must not be able to carry one. The check is deliberately about
+   * count-ness, not magnitude: a finished render cannot recompute provenance
+   * counts such as `blocksDropped` or `headerRewrites`, so no equality is
+   * pretended for them (see results/E9-E10-verdict.md).
+   */
+  test("E9: a counter that is not a non-negative integer fails and names the field", () => {
+    const fields = [
+      "renderedChars",
+      "inputChars",
+      "keptChars",
+      "markerChars",
+      "framingChars",
+      "omittedBodyChars",
+      "charsOmitted",
+      "markers",
+      "blockMarkers",
+      "gapMarkers",
+      "turnsOmitted",
+      "blocksDropped",
+      "headerRewrites",
+      "toolBlocks",
+    ] as const;
+    for (const field of fields) {
+      for (const value of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+        const result = audit(Object.assign(clean(), { [field]: value }) as TranscriptRender);
+        expect({ field, value, ok: result.ok }).toEqual({ field, value, ok: false });
+        expect({
+          field,
+          value,
+          named: result.failures.some((failure) => failure.startsWith(`${field} `)),
+        }).toEqual({ field, value, named: true });
+      }
+    }
+  });
+
+  test("E9: a lossless render cannot claim omitted characters", () => {
+    const result = audit({ ...clean(), charsOmitted: 3 });
+    expect(result).toEqual({
+      ok: false,
+      failures: ["charsOmitted 3 without loss (truncated false)"],
+    });
+    // The lossy fixture still passes with a consistent count; the number is
+    // not recomputable when a marker is compacted, so the audit does not
+    // pretend to know it.
+    expect(audit(lossy()).ok).toBe(true);
+  });
 });
 
 /**
@@ -200,5 +260,98 @@ describe("E8: starved loss and budgetUnachievable", () => {
     expect(result.ok).toBe(false);
     expect(result.failures.length).toBe(1);
     expect(result.failures[0]).toContain("budgetUnachievable with markers 1");
+  });
+});
+
+/**
+ * E10: every render the renderer can produce audits clean.
+ *
+ * The fixed fixtures above exercise the shapes a test author thought of. This
+ * generator draws the ones they did not: system-only prompts, image and
+ * non-image files, unknown and error tool outputs, duplicate ids, and string
+ * bodies. It asserts the audit, not a snapshot, so a shape that fails here is
+ * a real accounting disagreement rather than a changed string.
+ */
+describe("E10: audit(render).ok over generated prompts", () => {
+  const ALPHABET = "abc XYZ .,;:!?\n[]\"<>/_=-".split("");
+  const genText = fc
+    .array(fc.constantFrom(...ALPHABET), { maxLength: 120 })
+    .map((chars) => chars.join(""));
+
+  const genMessage = fc.oneof(
+    fc.record({
+      role: fc.constant("system"),
+      content: genText.map((text) => [{ type: "text", text }]),
+    }),
+    fc.record({
+      role: fc.constant("user"),
+      content: fc.tuple(genText, fc.integer({ min: 0, max: 3 })).map(([text, kind]) => {
+        if (kind === 0) return [{ type: "text", text }];
+        if (kind === 1) {
+          return [
+            { type: "text", text },
+            { type: "file", mediaType: "image/png", data: "aGVsbG8=" },
+          ];
+        }
+        if (kind === 2) {
+          return [
+            { type: "file", mediaType: "application/pdf", data: "JVBERi0xLjQK", filename: "spec.pdf" },
+          ];
+        }
+        return [{ type: "text", text }];
+      }),
+    }),
+    fc.record({
+      role: fc.constant("user"),
+      content: genText,
+    }),
+    fc.record({
+      role: fc.constant("assistant"),
+      content: fc.tuple(genText, fc.integer({ min: -1, max: 2 })).map(([text, kind]) =>
+        kind < 0
+          ? [{ type: "text", text }]
+          : [{ type: "tool-call", toolCallId: `t${kind}`, toolName: "lookup", input: { q: text } }],
+      ),
+    }),
+    fc.record({
+      role: fc.constant("tool"),
+      content: fc
+        .tuple(fc.integer({ min: 0, max: 3 }), genText, fc.integer({ min: 0, max: 4 }))
+        .map(([id, text, kind]) => [
+          {
+            type: "tool-result",
+            toolCallId: `t${id}`,
+            toolName: "lookup",
+            output:
+              kind === 0
+                ? { type: "text", value: text }
+                : kind === 1
+                ? { type: "error-text", value: text }
+                : kind === 2
+                ? { type: "json", value: { text } }
+                : kind === 3
+                ? { type: "error-json", value: { text } }
+                : { type: "execution-denied", reason: text },
+          },
+        ]),
+    }),
+  );
+
+  test("the generated render always audits clean", () => {
+    fc.assert(
+      fc.property(
+        fc.array(genMessage, { maxLength: 6 }),
+        fc.integer({ min: 0, max: 4_000 }),
+        fc.integer({ min: 0, max: 1_500 }),
+        (messages, cap, bodyCap) => {
+          const render = renderTranscriptDetailed(asPrompt(messages), {
+            maxTotalChars: cap,
+            maxToolResultChars: bodyCap,
+          });
+          expect(audit(render).failures).toEqual([]);
+        },
+      ),
+      { numRuns: 300 },
+    );
   });
 });

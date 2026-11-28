@@ -32,6 +32,31 @@ export interface AuditResult {
 export function audit(render: TranscriptRender): AuditResult {
   const failures: string[] = [];
 
+  // A counter is a count. A negative, fractional, NaN or infinite value is not
+  // a number the renderer can have produced, and every later check would
+  // compare against a value that is not a count.
+  const counters: Array<[string, number]> = [
+    ["renderedChars", render.renderedChars],
+    ["inputChars", render.inputChars],
+    ["keptChars", render.keptChars],
+    ["markerChars", render.markerChars],
+    ["framingChars", render.framingChars],
+    ["omittedBodyChars", render.omittedBodyChars],
+    ["charsOmitted", render.charsOmitted],
+    ["markers", render.markers],
+    ["blockMarkers", render.blockMarkers],
+    ["gapMarkers", render.gapMarkers],
+    ["turnsOmitted", render.turnsOmitted],
+    ["blocksDropped", render.blocksDropped],
+    ["headerRewrites", render.headerRewrites],
+    ["toolBlocks", render.toolBlocks],
+  ];
+  for (const [field, value] of counters) {
+    if (!Number.isInteger(value) || value < 0) {
+      failures.push(`${field} ${value} is not a non-negative integer`);
+    }
+  }
+
   if (render.renderedChars !== render.text.length) {
     failures.push(
       `renderedChars ${render.renderedChars} !== text.length ${render.text.length}`,
@@ -55,6 +80,17 @@ export function audit(render: TranscriptRender): AuditResult {
   if (render.truncated !== lost) {
     failures.push(
       `truncated ${render.truncated} !== loss (omittedBodyChars ${render.omittedBodyChars}, turnsOmitted ${render.turnsOmitted})`,
+    );
+  }
+
+  // Wire loss is set together with a marker or a starved marker, so a render
+  // that reports no source-body or turn loss must not also report omitted
+  // characters. The converse is not checked: a compact marker can lose chars
+  // without carrying the number, so `charsOmitted` is not recomputable from
+  // every text, and the audit must not pretend it is.
+  if (!render.truncated && render.charsOmitted !== 0) {
+    failures.push(
+      `charsOmitted ${render.charsOmitted} without loss (truncated false)`,
     );
   }
 
