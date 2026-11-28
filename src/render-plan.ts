@@ -514,18 +514,40 @@ function levelFourSelection(
   // results arrive unexplained. If the newest turn has no text, it gets the
   // marker and nothing else.
   const source = new Set(textUnits);
-  const newestText = [...source]
-    .map((unit) => reader.read(unit, maxBody).text)
-    .filter((text) => text.length > 0)
-    .join("\n\n");
+  const textOf = (units: readonly PlanUnit[]): string[] =>
+    units
+      .map((unit) => reader.read(unit, maxBody).text)
+      .filter((text) => text.length > 0);
+  // H3: clip each unit, then join. Clipping the join would let one unit's
+  // excess consume another unit's room and would split a grapheme at a
+  // separator boundary.
+  const newestTexts = textOf([...source]);
+  const newestText = newestTexts.join("\n\n");
   const headUnits =
     headTurn !== last && turns[headTurn] !== undefined
       ? turns[headTurn]!.units.filter((unit) => unit.kind === "text")
       : [];
-  const headText = headUnits
-    .map((unit) => reader.read(unit, maxBody).text)
-    .filter((text) => text.length > 0)
-    .join("\n\n");
+  const headTexts = textOf(headUnits);
+  const headText = headTexts.join("\n\n");
+
+  /** Clip each text to a proportional share of `room`, then join. */
+  const clipTexts = (texts: readonly string[], room: number): { text: string; omitted: number } => {
+    const total = texts.reduce((count, text) => count + text.length, 0);
+    const separators = 2 * Math.max(0, texts.length - 1);
+    if (total + separators <= room || total === 0) {
+      return { text: texts.join("\n\n"), omitted: 0 };
+    }
+    const denominator = total + separators;
+    const kept: string[] = [];
+    let omitted = 0;
+    for (const text of texts) {
+      const share = Math.max(0, Math.floor((room * text.length) / denominator));
+      const clipped = clip(text, share);
+      omitted += clipped.omitted;
+      if (clipped.text.length > 0) kept.push(clipped.text);
+    }
+    return { text: kept.join("\n\n"), omitted };
+  };
 
   const attempt = (includeHead: boolean): Selection | undefined => {
     const headPart = includeHead ? headText : "";
@@ -538,7 +560,7 @@ function levelFourSelection(
     // depends on the room the notice leaves. Reserve a notice first when loss
     // is certain, then iterate to the fixed point.
     const fit = (roomForText: number): { kept: string; notice: string; omitted: number } => {
-      const clipped = clip(newestText, Math.max(0, roomForText));
+      const clipped = clipTexts(newestTexts, Math.max(0, roomForText));
       const omitted = dropped.chars + clipped.omitted;
       // The two separator characters are only spent when there is retained text
       // to separate the notice from; a lone marker may use the whole budget.
