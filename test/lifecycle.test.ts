@@ -6,8 +6,9 @@ import { join } from "node:path";
 import type { HarnessEvent } from "../src/contract/index.js";
 import { MuseHarnessAdapter } from "../src/adapter.js";
 import { contextNoticePath, readContextNotice } from "../src/context-notice.js";
-import { fingerprintCompactionOutput } from "../src/fingerprint.js";
+import { fingerprintCompactionOutput, fingerprintTranscript } from "../src/fingerprint.js";
 import type { MuseNotification } from "../src/host.js";
+import { Journal, OUTCOME_UNKNOWN_TEXT, type JournalBackend } from "../src/journal.js";
 import { HEADERS, MuseLanguageModel, toToolResult, type TranscriptRenderer } from "../src/language-model.js";
 import { HarnessError } from "../src/contract/index.js";
 import { MuseHarnessSession, type SessionHost } from "../src/session.js";
@@ -2904,6 +2905,219 @@ describe("LiveSession render memory", () => {
       expect(live.renderMemory).toBeUndefined();
     } finally {
       await live.close();
+    }
+  });
+});
+
+/** An in-memory journal file used by the recovery tests. */
+class LifecycleJournalBackend implements JournalBackend {
+  text = "";
+
+  append(line: string): void {
+    this.text += line;
+  }
+
+  read(): string {
+    return this.text;
+  }
+}
+
+function seededJournal(sessionID: string, calls: Array<{
+  toolCallId: string;
+  tool: string;
+  input: unknown;
+}>): { journal: Journal; backend: LifecycleJournalBackend; ids: string[] } {
+  const backend = new LifecycleJournalBackend();
+  const journal = new Journal(sessionID, backend);
+  const ids: string[] = [];
+  for (const call of calls) {
+    const record = journal.intent({ ...call, turn: null });
+    journal.armed(record);
+    ids.push(record.id);
+  }
+  return { journal, backend, ids };
+}
+
+describe("journal recovery at doStream", () => {
+  function recoveryModel(
+    journal: Journal,
+    sessionID: string,
+    previous?: LanguageModelV3Prompt,
+  ): {
+    model: MuseLanguageModel;
+    registry: MuseSessionRegistry;
+    hosts: Array<{ commands: RecordedCommand[] }>;
+  } {
+    const stored = new Map<string, string>();
+    if (previous !== undefined) {
+      stored.set(storeKey(sessionID, ":transcript"), JSON.stringify(fingerprintTranscript(previous)));
+    }
+    const hosts: Array<{ commands: RecordedCommand[] }> = [];
+    const adapter = {
+      listModels: async () => [],
+      openSession: async (input: Record<string, unknown>) => {
+        const fake = fakeHost({ "turn/start": { turnId: "native-turn" } });
+        hosts.push({ commands: fake.commands });
+        return MuseHarnessSession.fromNativeSession(
+          fake.host,
+          { sessionId: input.sessionId as string, cwd: input.cwd as string },
+          "native-recovery",
+        );
+      },
+    } as unknown as MuseHarnessAdapter;
+    const registry = new MuseSessionRegistry(
+      adapter,
+      {
+        get: async (key) => stored.get(key),
+        set: async (key, value) => {
+          stored.set(key, value);
+        },
+      },
+      () => journal,
+    );
+    const model = new MuseLanguageModel("muse-spark-1.3", {}, registry, "muse");
+    return { model, registry, hosts };
+  }
+
+  function request(sessionID: string, messages: unknown[]): LanguageModelV3CallOptions {
+    return {
+      prompt: messages,
+      tools: [BRIDGE_TOOL],
+      headers: {
+        [HEADERS.kind]: "primary",
+        [HEADERS.session]: sessionID,
+        [HEADERS.directory]: "/tmp",
+      },
+    } as unknown as LanguageModelV3CallOptions;
+  }
+
+  function turnText(hosts: Array<{ commands: RecordedCommand[] }>): string {
+    const start = hosts.at(-1)?.commands.find((entry) => entry.method === "turn/start");
+    const input = start?.params.input;
+    if (!Array.isArray(input)) return "";
+    return input
+      .map((block) => (block as { text?: string }).text ?? "")
+      .join("\n");
+  }
+
+  test("a result carried by the prompt marks the call DONE without storing it", async () => {
+    const sessionID = "oc-journal-done";
+    const seeded = seededJournal(sessionID, [
+      { toolCallId: "muse_tool_1", tool: "lookup", input: { q: "x" } },
+    ]);
+    const { model, registry, hosts } = recoveryModel(seeded.journal, sessionID, [
+      { role: "user", content: [{ type: "text", text: "an older turn" }] },
+    ]);
+    const stream = await model.doStream(
+      request(sessionID, [
+        { role: "system", content: "sys" },
+        { role: "user", content: [{ type: "text", text: "run it" }] },
+        {
+          role: "assistant",
+          content: [
+            { type: "tool-call", toolCallId: "muse_tool_1", toolName: "lookup", input: { q: "x" } },
+          ],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "muse_tool_1",
+              toolName: "lookup",
+              output: { type: "text", value: "the real answer" },
+            },
+          ],
+        },
+        { role: "user", content: [{ type: "text", text: "continue" }] },
+      ]),
+    );
+    try {
+      const done = seeded.journal.read().rows.filter((row) => row.phase === "DONE");
+      expect(done).toHaveLength(1);
+      expect(done[0]?.id).toBe(seeded.ids[0]);
+      expect(done[0]?.source).toBe("prompt");
+      // The result is reused from the prompt, never copied into the journal.
+      expect(seeded.backend.read()).not.toContain("the real answer");
+      // The native session was rebuilt from the divergent prompt; recovery
+      // ran before the rebuild and the new seed carries the result.
+      expect(hosts).toHaveLength(2);
+      const text = turnText(hosts);
+      expect(text).toContain("the real answer");
+      expect(text).not.toContain("OUTCOME UNKNOWN");
+    } finally {
+      await stream.stream.cancel();
+      await registry.closeAll();
+    }
+  });
+
+  test("a call with no result gets exactly one explicit unknown and is not re-executed", async () => {
+    const sessionID = "oc-journal-unknown";
+    const seeded = seededJournal(sessionID, [
+      { toolCallId: "muse_tool_1", tool: "lookup", input: { q: "x" } },
+    ]);
+    const { model, registry, hosts } = recoveryModel(seeded.journal, sessionID, [
+      { role: "user", content: [{ type: "text", text: "an older turn" }] },
+    ]);
+    const stream = await model.doStream(
+      request(sessionID, [
+        { role: "system", content: "sys" },
+        { role: "user", content: [{ type: "text", text: "run it" }] },
+        {
+          role: "assistant",
+          content: [
+            { type: "tool-call", toolCallId: "muse_tool_1", toolName: "lookup", input: { q: "x" } },
+          ],
+        },
+        { role: "user", content: [{ type: "text", text: "continue" }] },
+      ]),
+    );
+    try {
+      const text = turnText(hosts);
+      expect(text.split("OUTCOME UNKNOWN").length - 1).toBe(1);
+      expect(text).toContain(OUTCOME_UNKNOWN_TEXT);
+      // Nothing closed the call, and the prompt notice is not a result.
+      expect(seeded.journal.read().rows.some((row) => row.phase === "DONE")).toBe(false);
+      expect(seeded.journal.unresolved()).toHaveLength(1);
+      // A rebuild, and the recovery path still issues no new tool call.
+      expect(hosts).toHaveLength(2);
+      expect(text).toContain("run it");
+    } finally {
+      await stream.stream.cancel();
+      await registry.closeAll();
+    }
+  });
+
+  test("a call absent from the prompt is left alone", async () => {
+    const sessionID = "oc-journal-absent";
+    const seeded = seededJournal(sessionID, [
+      { toolCallId: "muse_tool_1", tool: "lookup", input: { q: "in-prompt" } },
+      { toolCallId: "muse_tool_9", tool: "lookup", input: { q: "never-in-prompt" } },
+    ]);
+    const { model, registry, hosts } = recoveryModel(seeded.journal, sessionID, [
+      { role: "user", content: [{ type: "text", text: "an older turn" }] },
+    ]);
+    const stream = await model.doStream(
+      request(sessionID, [
+        { role: "system", content: "sys" },
+        { role: "user", content: [{ type: "text", text: "run it" }] },
+        {
+          role: "assistant",
+          content: [
+            { type: "tool-call", toolCallId: "muse_tool_1", toolName: "lookup", input: { q: "in-prompt" } },
+          ],
+        },
+        { role: "user", content: [{ type: "text", text: "continue" }] },
+      ]),
+    );
+    try {
+      const text = turnText(hosts);
+      expect(text.split("OUTCOME UNKNOWN").length - 1).toBe(1);
+      expect(seeded.journal.unresolved()).toHaveLength(2);
+      expect(seeded.journal.unresolved().map((call) => call.toolCallId)).toContain("muse_tool_9");
+    } finally {
+      await stream.stream.cancel();
+      await registry.closeAll();
     }
   });
 });

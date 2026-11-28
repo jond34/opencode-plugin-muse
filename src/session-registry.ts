@@ -5,6 +5,7 @@ import type { Action, Level, RenderMemory } from "./render-plan.js";
 import type { HistoryCompactedEvent } from "./session.js";
 import type { TruncationKind } from "./transcript.js";
 import { StreamConverter } from "./convert.js";
+import { openJournal, type Journal, type JournalCall } from "./journal.js";
 import { appendLedgerRow, appendUsage, type HistoryRow } from "./usage-ledger.js";
 import {
   decidePromptPolicy,
@@ -268,6 +269,8 @@ export class LiveSession {
   private compactionPendingValue = false;
   private nativeCheckpointValue = false;
   private lastCompactionValue: HistoryCompactedEvent | null = null;
+  /** Minted journal ids per provider call id, for the DONE join. */
+  private readonly journalCalls = new Map<string, JournalCall[]>();
 
   /** True until the first step seeds the prompt diff. */
   get isFresh(): boolean {
@@ -339,6 +342,13 @@ export class LiveSession {
      */
     nativeDeveloperPrompt = developerPrompt.trim().length > 0,
     private readonly strictContainment = false,
+    /**
+     * The durable record of logical tool calls. Absent when journaling is not
+     * configured (direct constructions, the fake harness without a store);
+     * every journal write is then skipped and the in-memory park is the only
+     * state, exactly as before.
+     */
+    private readonly journal?: Journal,
   ) {
     this.openCodeSessionId = openCodeSessionId;
     this.nativeHasHistoryValue = nativeHasHistory;
@@ -727,8 +737,32 @@ export class LiveSession {
     });
   }
 
-  /** Emit a tool call to OpenCode and park the step. */
+  /**
+   * Emit a tool call to OpenCode and park the step.
+   *
+   * The journal `INTENT` is written and fsynced before the part is enqueued:
+   * that is the last moment this process controls, and a failed write must
+   * refuse the dispatch rather than leave an unrecorded call in flight. The
+   * `ARMED` mark follows the enqueue; its failure cannot undo the dispatch and
+   * leaves the call `INTENT`, which is still unresolved and therefore unknown.
+   */
   emitToolCall(call: { toolCallId: string; toolName: string; input: unknown }): void {
+    let record: JournalCall | undefined;
+    if (this.journal) {
+      try {
+        record = this.journal.intent({
+          toolCallId: call.toolCallId,
+          tool: call.toolName,
+          input: call.input,
+          turn: this.currentTurnId,
+        });
+      } catch (error) {
+        // The bridge parks the call before it reaches this seam. A refused
+        // dispatch must not leave that promise parked with no part to answer.
+        this.pending.delete(call.toolCallId);
+        throw error;
+      }
+    }
     this.turnToolCalls += 1;
     this.enqueue({
       type: "tool-call",
@@ -736,6 +770,17 @@ export class LiveSession {
       toolName: call.toolName,
       input: typeof call.input === "string" ? call.input : JSON.stringify(call.input),
     });
+    if (record) {
+      const list = this.journalCalls.get(call.toolCallId);
+      if (list === undefined) this.journalCalls.set(call.toolCallId, [record]);
+      else list.push(record);
+      try {
+        this.journal?.armed(record);
+      } catch {
+        // The part is already handed off. The INTENT row remains, so the call
+        // is unresolved — the honest state — instead of a failed dispatch.
+      }
+    }
     this.schedulePark();
   }
 
@@ -890,10 +935,26 @@ export class LiveSession {
     });
   }
 
-  /** Resolve a parked tool call from an OpenCode tool result. */
+  /** Is this provider call id parked in this process right now? */
+  isPending(toolCallId: string): boolean {
+    return this.pending.has(toolCallId);
+  }
+
+  /**
+   * Resolve a parked tool call from an OpenCode tool result.
+   *
+   * `DONE` is written before the promise resolves, keyed by the minted journal
+   * id rather than the provider id. A journal failure therefore surfaces and
+   * leaves the call unresolved instead of pretending the result was recorded.
+   * Two logins of the same provider id are ambiguous: no row is closed.
+   */
   resolvePending(toolCallId: string, result: HarnessToolResult): void {
     const pending = this.pending.get(toolCallId);
     if (!pending) return;
+    const records = this.journalCalls.get(toolCallId) ?? [];
+    const record = records.length === 1 ? records[0] : undefined;
+    if (record !== undefined && this.journal) this.journal.done(record);
+    this.journalCalls.delete(toolCallId);
     this.pending.delete(toolCallId);
     pending.resolve(result);
   }
@@ -902,6 +963,8 @@ export class LiveSession {
   clearPending(error: Error): void {
     for (const pending of this.pending.values()) pending.reject(error);
     this.pending.clear();
+    // A rejected call has no result, so its journal row stays unresolved.
+    this.journalCalls.clear();
   }
 
   async close(): Promise<void> {
@@ -939,16 +1002,43 @@ export class MuseSessionRegistry {
   private readonly nativeCompactions = new Map<string, NativeCompactionMarker>();
   /** Tail of the in-flight `get` per opencode id, so one key opens once. */
   private readonly getChains = new Map<string, Promise<unknown>>();
+  private readonly journals = new Map<string, Journal>();
   private readonly adapter: LanguageAdapter;
   private readonly store: SessionStore | undefined;
+  private readonly journalFactory: ((sessionID: string) => Journal | undefined) | undefined;
   private hostFingerprintValue: string | null = null;
   private promptDeliveryValue: PromptDelivery = "unknown";
   private containmentModeValue: "strict" | "warn" | "off" = "warn";
   private turnObserverValue: ((failure: HarnessFailure | null) => void) | undefined;
 
-  constructor(adapter: LanguageAdapter, store?: SessionStore) {
+  constructor(
+    adapter: LanguageAdapter,
+    store?: SessionStore,
+    /**
+     * Overrides the journal backend (tests inject an in-memory one). The
+     * default is on only when the durable session store exists — the plugin's
+     * production wiring — and off under `NODE_ENV=test`, matching the ledger's
+     * rule that an offline test must not write durable state.
+     */
+    journalFactory?: (sessionID: string) => Journal | undefined,
+  ) {
     this.adapter = adapter;
     this.store = store;
+    this.journalFactory =
+      journalFactory ??
+      (store === undefined || process.env.NODE_ENV === "test"
+        ? undefined
+        : (sessionID: string) => openJournal(sessionID));
+  }
+
+  /** The journal for one OpenCode session, created on first use. */
+  journalFor(sessionID: string): Journal | undefined {
+    if (this.journalFactory === undefined) return undefined;
+    const cached = this.journals.get(sessionID);
+    if (cached !== undefined) return cached;
+    const journal = this.journalFactory(sessionID);
+    if (journal !== undefined) this.journals.set(sessionID, journal);
+    return journal;
   }
 
   /** Record the served schema fingerprint for ledger rows and containment. */
@@ -1184,6 +1274,7 @@ export class MuseSessionRegistry {
       own !== undefined,
       nativePrompt,
       this.containmentModeValue === "strict",
+      this.journalFor(openCodeSessionId),
     );
     live.onTurnTerminal = this.turnObserverValue;
     const transcript = parseFingerprints(await this.store?.get(storeKey(openCodeSessionId, ":transcript")));

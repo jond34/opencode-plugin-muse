@@ -1,10 +1,17 @@
 import { describe, expect, test } from "bun:test";
+import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import { connect } from "node:net";
 import { MuseHarnessAdapter } from "../src/adapter.js";
 import type { HarnessEvent } from "../src/contract/index.js";
 import { MuseHost, type MuseNotification, type NotificationSink } from "../src/host.js";
+import { Journal, argsHash, parseJournalText, type JournalBackend } from "../src/journal.js";
 import { MuseHarnessSession, type SessionHost } from "../src/session.js";
-import { MuseSessionRegistry, storeKey, type SessionStore } from "../src/session-registry.js";
+import {
+  LiveSession,
+  MuseSessionRegistry,
+  storeKey,
+  type SessionStore,
+} from "../src/session-registry.js";
 
 const STARTED = { "session/start": { session: { sessionId: "native-1", modelId: "muse-spark-1.3" } } };
 
@@ -450,6 +457,225 @@ describe("a host that dies mid-session", () => {
       expect(second.muse.nativeSessionId).toBe("native-2");
     } finally {
       await registry.closeAll();
+    }
+  });
+});
+
+/** An in-memory journal file, with injectable write/fsync failures. */
+class MemoryJournalBackend implements JournalBackend {
+  text = "";
+  readonly appends: Array<{ line: string; durable: boolean }> = [];
+  onAppend: ((line: string, durable: boolean) => void) | undefined;
+  fail: ((line: string, durable: boolean) => boolean) | undefined;
+
+  append(line: string, durable: boolean): void {
+    if (this.fail?.(line, durable) === true) throw new Error("journal write failed");
+    this.onAppend?.(line, durable);
+    this.appends.push({ line, durable });
+    this.text += line;
+  }
+
+  read(): string {
+    return this.text;
+  }
+}
+
+function journalFor(sessionID: string, backend: MemoryJournalBackend): Journal {
+  return new Journal(sessionID, backend);
+}
+
+function liveWithJournal(sessionID: string, journal: Journal): LiveSession {
+  const { host } = fakeHost();
+  const session = MuseHarnessSession.fromNativeSession(
+    host,
+    { sessionId: sessionID, cwd: "/tmp" },
+    "native-journal",
+  );
+  return new LiveSession(sessionID, session, { current: [] }, "", false, true, false, journal);
+}
+
+function captureParts(): {
+  parts: LanguageModelV3StreamPart[];
+  controller: ReadableStreamDefaultController<LanguageModelV3StreamPart>;
+} {
+  const parts: LanguageModelV3StreamPart[] = [];
+  const controller = {
+    enqueue: (part: LanguageModelV3StreamPart) => parts.push(part),
+    close: () => {},
+  } as unknown as ReadableStreamDefaultController<LanguageModelV3StreamPart>;
+  return { parts, controller };
+}
+
+describe("the tool-call durability journal", () => {
+  test("INTENT is durable before the tool-call part is enqueued", async () => {
+    const backend = new MemoryJournalBackend();
+    const journal = journalFor("oc-journal-order", backend);
+    const live = liveWithJournal("oc-journal-order", journal);
+    const { parts, controller } = captureParts();
+    const order: string[] = [];
+    backend.onAppend = (line) => {
+      const phase = (JSON.parse(line) as { phase: string }).phase;
+      order.push(phase);
+      // Nothing has been enqueued when the INTENT hits the file.
+      if (phase === "INTENT") {
+        expect(parts.some((part) => part.type === "tool-call")).toBe(false);
+      }
+    };
+    try {
+      live.setActiveTurn(true, "native-turn");
+      live.attach(controller);
+      live.emitToolCall({ toolCallId: "tc-order", toolName: "lookup", input: { q: "x" } });
+      expect(order).toEqual(["INTENT", "ARMED"]);
+      expect(backend.appends.map((entry) => entry.durable)).toEqual([true, false]);
+      expect(parts.some((part) => part.type === "tool-call")).toBe(true);
+    } finally {
+      await live.close();
+    }
+  });
+
+  test("a failing journal write refuses the dispatch", async () => {
+    const backend = new MemoryJournalBackend();
+    const journal = journalFor("oc-journal-fail", backend);
+    const live = liveWithJournal("oc-journal-fail", journal);
+    const { parts, controller } = captureParts();
+    backend.fail = (line) => (JSON.parse(line) as { phase: string }).phase === "INTENT";
+    try {
+      live.setActiveTurn(true, "native-turn");
+      live.attach(controller);
+      // The bridge parks the call before it reaches `emitToolCall`.
+      live.pending.set("tc-fail", {
+        id: "tc-fail",
+        name: "lookup",
+        input: {},
+        resolve: () => {},
+        reject: () => {},
+      });
+      expect(() =>
+        live.emitToolCall({ toolCallId: "tc-fail", toolName: "lookup", input: { q: "x" } }),
+      ).toThrow("journal write failed");
+      expect(parts.some((part) => part.type === "tool-call")).toBe(false);
+      expect(backend.appends).toHaveLength(0);
+      // A refused dispatch is not left parked.
+      expect(live.pendingCount()).toBe(0);
+    } finally {
+      await live.close();
+    }
+  });
+
+  test("a crash after INTENT leaves the call unresolved", async () => {
+    const backend = new MemoryJournalBackend();
+    const journal = journalFor("oc-journal-crash", backend);
+    const live = liveWithJournal("oc-journal-crash", journal);
+    const { parts, controller } = captureParts();
+    // The ARMED mark fails, which is what a process dying after the durable
+    // INTENT looks like from the file's side. The dispatch still happened.
+    backend.fail = (line) => (JSON.parse(line) as { phase: string }).phase === "ARMED";
+    try {
+      live.setActiveTurn(true, "native-turn");
+      live.attach(controller);
+      live.emitToolCall({ toolCallId: "tc-crash", toolName: "lookup", input: { q: "x" } });
+      expect(parts.some((part) => part.type === "tool-call")).toBe(true);
+      const reopened = journalFor("oc-journal-crash", backend);
+      expect(reopened.read().rows.map((row) => row.phase)).toEqual(["INTENT"]);
+      expect(reopened.unresolved().map((call) => call.toolCallId)).toEqual(["tc-crash"]);
+    } finally {
+      await live.close();
+    }
+  });
+
+  test("a torn last line is skipped and flagged, not read as a call", () => {
+    const backend = new MemoryJournalBackend();
+    const journal = journalFor("oc-journal-torn", backend);
+    const call = journal.intent({ toolCallId: "tc-torn", tool: "lookup", input: {}, turn: null });
+    const torn = parseJournalText(`${backend.read()}{"v":1,"id":"half-written"`, "oc-journal-torn");
+    expect(torn.torn).toBe(true);
+    expect(torn.rows).toHaveLength(1);
+    expect(torn.unresolved.map((entry) => entry.id)).toEqual([call.id]);
+    expect(torn.invalid).toBe(0);
+  });
+
+  test("an fsync error leaves the phase not DONE and surfaces", async () => {
+    const backend = new MemoryJournalBackend();
+    const journal = journalFor("oc-journal-fsync", backend);
+    const live = liveWithJournal("oc-journal-fsync", journal);
+    try {
+      live.pending.set("tc-fsync", {
+        id: "tc-fsync",
+        name: "lookup",
+        input: {},
+        resolve: () => {},
+        reject: () => {},
+      });
+      live.emitToolCall({ toolCallId: "tc-fsync", toolName: "lookup", input: {} });
+      backend.fail = (line) => (JSON.parse(line) as { phase: string }).phase === "DONE";
+      expect(() =>
+        live.resolvePending("tc-fsync", { content: [], isError: false }),
+      ).toThrow("journal write failed");
+      const read = journalFor("oc-journal-fsync", backend).read();
+      expect(read.rows.at(-1)?.phase).toBe("ARMED");
+      expect(read.unresolved).toHaveLength(1);
+      // The parked promise was not resolved behind the failed record.
+      expect(live.pendingCount()).toBe(1);
+    } finally {
+      await live.close();
+    }
+  });
+
+  test("two calls with the same provider id get distinct minted ids", async () => {
+    const backend = new MemoryJournalBackend();
+    const journal = journalFor("oc-journal-dup", backend);
+    const live = liveWithJournal("oc-journal-dup", journal);
+    const { controller } = captureParts();
+    try {
+      live.setActiveTurn(true, "native-turn");
+      live.attach(controller);
+      live.emitToolCall({ toolCallId: "same-id", toolName: "lookup", input: { q: "one" } });
+      live.emitToolCall({ toolCallId: "same-id", toolName: "lookup", input: { q: "two" } });
+      const intents = journal
+        .read()
+        .rows.filter((row) => row.phase === "INTENT" && row.toolCallId === "same-id");
+      expect(intents).toHaveLength(2);
+      expect(new Set(intents.map((row) => row.id)).size).toBe(2);
+      expect(journal.unresolved()).toHaveLength(2);
+    } finally {
+      await live.close();
+    }
+  });
+
+  test("the journal bytes carry no raw arguments or tool output", async () => {
+    const argumentSecret = "ARG-SECRET-7b1f";
+    const outputSecret = "OUTPUT-SECRET-2a4c";
+    const backend = new MemoryJournalBackend();
+    const journal = journalFor("oc-journal-bytes", backend);
+    const live = liveWithJournal("oc-journal-bytes", journal);
+    try {
+      live.pending.set("tc-bytes", {
+        id: "tc-bytes",
+        name: "lookup",
+        input: {},
+        resolve: () => {},
+        reject: () => {},
+      });
+      live.emitToolCall({
+        toolCallId: "tc-bytes",
+        toolName: "lookup",
+        input: { token: argumentSecret },
+      });
+      live.resolvePending("tc-bytes", {
+        content: [{ type: "text", text: outputSecret }],
+        isError: false,
+      });
+      const bytes = backend.read();
+      expect(bytes.includes(argumentSecret)).toBe(false);
+      expect(bytes.includes(outputSecret)).toBe(false);
+      const first = JSON.parse(bytes.split("\n")[0] ?? "") as Record<string, unknown>;
+      expect(first.argsHash).toBe(argsHash({ token: argumentSecret }));
+      expect(first.argsHash).toMatch(/^[0-9a-f]{64}$/);
+      expect(first).not.toHaveProperty("input");
+      expect(first).not.toHaveProperty("output");
+      expect(journal.read().rows.map((row) => row.phase)).toEqual(["INTENT", "ARMED", "DONE"]);
+    } finally {
+      await live.close();
     }
   });
 });

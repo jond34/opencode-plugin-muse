@@ -24,6 +24,7 @@ import {
 } from "./fingerprint.js";
 import { nativeHistoryEnabled } from "./flags.js";
 import { decideHistory, isToolOnlyRewrite } from "./history.js";
+import { recoverOutcomes } from "./journal.js";
 import type { LiveSession, MuseSessionRegistry, ToolDefinition } from "./session-registry.js";
 import { toAIUsage } from "./session-registry.js";
 import {
@@ -261,6 +262,27 @@ export class MuseLanguageModel implements LanguageModelV3 {
       sessionTools,
       preamble,
     );
+    // A call the journal left unresolved is either answered by a result the
+    // incoming prompt already carries (mark it done, keep no content) or
+    // announced as an explicit unknown. Only calls that appear as tool calls
+    // in *this* prompt are eligible; old calls are never injected.
+    //
+    // The augmented prompt is used for rendering only. Slicing, prompt length,
+    // tool-result resolution and transcript fingerprints stay on the prompt
+    // OpenCode actually sent, so a synthetic message can never shift an index
+    // or become part of the stored reconciliation chain.
+    let renderPrompt: LanguageModelV3Prompt = options.prompt;
+    const journal = this.registry.journalFor(sessionID);
+    if (journal !== undefined) {
+      const unresolved = journal
+        .unresolved()
+        .filter((call) => !live.isPending(call.toolCallId));
+      if (unresolved.length > 0) {
+        const recovery = recoverOutcomes(options.prompt, unresolved);
+        for (const call of recovery.completed) journal.done(call, "prompt");
+        renderPrompt = recovery.prompt;
+      }
+    }
     let reseed = false;
     // The identity of the last body this session sent. Captured before any
     // rebuild: a rebuilt native session holds nothing, so it has no comparable
@@ -393,7 +415,7 @@ export class MuseLanguageModel implements LanguageModelV3 {
         images: allImages(options.prompt),
       });
     const probeSeedIdentity = (): { identity: string; chars: number } => {
-      const probe = this.render(options.prompt, { previous: live.renderMemory });
+      const probe = this.render(renderPrompt, { previous: live.renderMemory });
       return { identity: seedIdentityFor(probe.text), chars: probe.text.length };
     };
     // A native checkpoint already holds the history. Rebuilding it here would
@@ -509,7 +531,7 @@ export class MuseLanguageModel implements LanguageModelV3 {
         seedFull = decision.mode === "full";
         seedReason = decision.reason;
         rendered = seedFull
-          ? this.render(options.prompt, { previous: live.renderMemory })
+          ? this.render(renderPrompt, { previous: live.renderMemory })
           : EMPTY_RENDER;
         // Hash equality decides `same` here, where the body exists. If this
         // step would replay a transcript the native session already holds byte
