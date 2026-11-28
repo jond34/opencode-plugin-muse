@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import fc from "fast-check";
+import { audit } from "../src/audit.js";
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
 import {
   MISSING_RESULT_SENTINEL,
@@ -163,6 +164,50 @@ describe("framing accounting", () => {
     // text itself is kept content.
     expect(withSystem.framingChars - without.framingChars).toBe(2);
     expect(withSystem.keptChars - without.keptChars).toBe(systemText.length);
+  });
+
+  test("H2b: a system-only prompt has no separator to frame", () => {
+    // The E11 constant-width survivor: adding 2 unconditionally passes every
+    // multi-message fixture, because only a prompt with no body reaches the
+    // zero-separator branch.
+    const render = renderTranscriptDetailed(asPrompt([system("hello")]), {
+      maxTotalChars: 10,
+    });
+    expect(render.text).toBe("hello");
+    expect(render.framingChars).toBe(0);
+    expect(render.renderedChars).toBe(5);
+    expect(identities(render)).toEqual([]);
+    expect(audit(render)).toEqual({ ok: true, failures: [] });
+  });
+
+  test("H4: multibyte content is counted in code units and keeps every identity", () => {
+    // The E11 seed S3 class: a UTF-8 byte count in a framing counter passes
+    // ASCII fixtures and the lone-surrogate validity test. The fixture keeps
+    // multibyte tool text inside a clipped block, so the block's own framing
+    // counter is the one that would diverge.
+    const render = renderTranscriptDetailed(
+      asPrompt([user("see the log"), call("c1", "😀"), result("c1", "😀".repeat(100))]),
+      { maxTotalChars: 2_000, maxToolResultChars: 40 },
+    );
+    expect(render.markers).toBeGreaterThan(0);
+    expect(new TextEncoder().encode(render.text).length).toBeGreaterThan(render.text.length);
+    expect(render.renderedChars).toBe(render.text.length);
+    expect(identities(render)).toEqual([]);
+    expect(audit(render).ok).toBe(true);
+  });
+
+  test("L4a: markerChars is the emitted marker's length, not a multiple", () => {
+    // E11 seed S2 doubled `markerChars` and the marker-count tests still
+    // passed, because they counted markers rather than marker characters.
+    const render = renderTranscriptDetailed(
+      asPrompt([user("q"), call("c2"), result("c2", "z".repeat(400))]),
+      { maxToolResultChars: 80 },
+    );
+    const markerLine = render.text.split("\n").find((line) => line.startsWith("[truncated"));
+    if (markerLine === undefined) throw new Error("no marker line");
+    expect(render.text).toContain(markerLine);
+    expect(render.markerChars).toBe(markerLine.length);
+    expect(identities(render)).toEqual([]);
   });
 
   test("H3: a multi-unit newest turn is clipped per unit, not as one join", () => {
