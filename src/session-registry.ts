@@ -265,6 +265,12 @@ export class LiveSession {
     hostFingerprint: null,
   };
   private stepStartedAt = 0;
+  /**
+   * The served model reported by this step's own turn, resolved at its
+   * terminal. Null when the turn did not report one; never a previous turn's
+   * model and never the selected alias.
+   */
+  private stepServedModel: string | null = null;
   private turnToolCalls = 0;
   private compactionPendingValue = false;
   private nativeCheckpointValue = false;
@@ -554,6 +560,11 @@ export class LiveSession {
           });
         }
         if (event.type === "turn.terminal") {
+          // Resolve identity before the step settles: the row is written by
+          // `endStep`, and the model must belong to the turn that just ended.
+          this.stepServedModel = this.muse.servedModelForTurn(
+            event.turn.nativeRef.id ?? event.turn.id,
+          );
           this.setActiveTurn(false);
           if (event.turn.status === "failed") {
             this.terminalError = new Error(event.failure?.message ?? "Muse turn failed");
@@ -719,6 +730,7 @@ export class LiveSession {
     this.stepReason = reason;
     this.stepStats = stats;
     this.stepStartedAt = Date.now();
+    this.stepServedModel = null;
   }
 
   /** Record a compaction or reseed explanation beside the turn rows. */
@@ -923,7 +935,17 @@ export class LiveSession {
       ...(this.stepStats.seedChanged === undefined ? {} : { seedChanged: this.stepStats.seedChanged }),
       ...(this.stepStats.seedBasis === undefined ? {} : { seedBasis: this.stepStats.seedBasis }),
       ...(this.stepStats.divergedAt === undefined ? {} : { divergedAt: this.stepStats.divergedAt }),
-      ...(this.stepStats.prefixKey === undefined ? {} : { prefixKey: this.stepStats.prefixKey }),
+      ...(this.stepStats.prefixKey === undefined
+        ? {}
+        : {
+            prefixKey: {
+              ...this.stepStats.prefixKey,
+              // The prefix is built before the turn runs, so the served
+              // identity is only knowable once this step's own completion has
+              // reported it. Unknown stays null; the alias is never a fallback.
+              modelServed: this.stepServedModel,
+            },
+          }),
       hostFingerprint: this.stepStats.hostFingerprint,
       // Read-and-reset here, not at `beginStep`: a parked step writes no row, so
       // its fills belong to the next row that is. A row can therefore cover

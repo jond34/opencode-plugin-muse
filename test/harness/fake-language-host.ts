@@ -125,6 +125,8 @@ export class FakeSession implements LanguageSession {
   private messageCount = 0;
   private calls = 0;
   private closed = false;
+  /** The model this fake actually serves for each turn. */
+  private readonly servedByTurn = new Map<string, string>();
   /** Every bridge answer the model received, in call order. */
   readonly toolResults: HarnessToolResult[] = [];
   /** Every rejection that reached the model instead of a tool result. */
@@ -171,9 +173,19 @@ export class FakeSession implements LanguageSession {
     return Promise.resolve();
   }
 
+  /**
+   * This fake is the server: the model it answers a turn with is the model it
+   * recorded at `startTurn`. It does not know the real host's per-completion
+   * usage shape, so it reports only what it actually served.
+   */
+  servedModelForTurn(nativeTurnId: string): string | null {
+    return this.servedByTurn.get(nativeTurnId) ?? null;
+  }
+
   async startTurn(input: StartTurnInput): Promise<HarnessTurn> {
     const text = textOf(input.message.content);
     this.startTexts.push(text);
+    if (this.infoValue.model !== null) this.servedByTurn.set(input.turnId, this.infoValue.model);
     const turn: HarnessTurn = {
       id: input.turnId,
       nativeRef: { id: input.turnId, strength: "strong" },

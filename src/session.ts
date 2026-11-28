@@ -234,6 +234,13 @@ const WATCHDOG_INTERRUPT_BUDGET_MS = 2_000;
 const DEFAULT_ACK_DEADLINE_MS = 30_000;
 
 /**
+ * How many completed turns keep their served-model identity. The registry asks
+ * for a turn's model as its terminal is handled; older entries are only useful
+ * for late lookups, so a small bound is enough.
+ */
+const SERVED_MODEL_TURNS_KEPT = 64;
+
+/**
  * Bound a promise by a deadline and an abort signal.
  *
  * The work itself is not cancelled: the connection offers no cancellation, so
@@ -344,6 +351,16 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
   /** Last cumulative cost seen for this native session; deltas price a turn. */
   private lastCumulativeUsd: number | undefined;
   private lastContextUsage: ContextUsage | null = null;
+  /**
+   * Effective model per native turn, from `session/tokenUsage.modelId`.
+   *
+   * The field is per completion, so it identifies the completion that produced
+   * a turn's usage; it is not the selected alias. A turn whose completions
+   * reported two different models (or an explicit null) stores `null`: the
+   * turn's summed counters cannot honestly carry one model's identity. Bounded
+   * so a long session does not retain every turn.
+   */
+  private readonly servedModelByTurn = new Map<string, string | null>();
   private readonly pendingCompactions = new Map<string, Record<string, unknown>>();
   private readonly emittedCompactions = new Set<string>();
   private compactionCountValue = 0;
@@ -621,6 +638,19 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
   /** Latest `session/contextUsage` for this session, if the host sent one. */
   get contextUsage(): ContextUsage | null {
     return this.lastContextUsage;
+  }
+
+  /**
+   * The effective model the host reported for a native turn's completions.
+   *
+   * `session/tokenUsage.modelId` (`msp.d.ts:3007`) is the measured identity of
+   * the completion that produced the usage, so this answers "which model served
+   * that turn" without consulting the selected alias or a previous turn. Null
+   * means the host did not report one, reported conflicting ones, or the turn
+   * is unknown here — never a guess.
+   */
+  servedModelForTurn(nativeTurnId: string): string | null {
+    return this.servedModelByTurn.get(nativeTurnId) ?? null;
   }
 
   /** How many Muse-side compactions this session reported. */
@@ -1569,6 +1599,10 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
   private onTurnStarted(params: Record<string, unknown>): void {
     const nativeTurnId = typeof params.turnId === "string" ? params.turnId : undefined;
     if (nativeTurnId === undefined) return;
+    // A resumed host can replay frames from before the resume. Clear any
+    // identity already recorded under this id so a report from an earlier life
+    // cannot be attributed to the turn starting now.
+    this.servedModelByTurn.delete(nativeTurnId);
     const hostTurnId = this.resolveTurnId(nativeTurnId, params.commandId);
     const existing = this.turns.get(hostTurnId);
     if (existing && existing.turn.status !== "pending") return;
@@ -1642,6 +1676,7 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
     this.hostToNative.delete(hostTurnId);
     this.assumedTurnIds.delete(nativeTurnId);
     this.turnUsage.delete(nativeTurnId);
+    this.servedModelByTurn.delete(nativeTurnId);
     // Same rule as the watchdog: an admitted turn the host is waiting on must
     // get its terminal, not be retired silently as a reservation that never
     // reached anyone. A queued ack was announced to opencode as the turn that
@@ -1660,9 +1695,36 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
     );
   }
 
+  /**
+   * Record one completion's effective model against its native turn.
+   *
+   * Only a non-empty string is an identity. Two different strings on one turn,
+   * or an explicit pre-schema `null`, make the turn's aggregate unattributable
+   * and store `null`.
+   */
+  private noteServedModel(nativeTurnId: string, modelId: unknown): void {
+    if (modelId === null) {
+      this.servedModelByTurn.set(nativeTurnId, null);
+      return;
+    }
+    if (typeof modelId !== "string" || modelId.length === 0) return;
+    const known = this.servedModelByTurn.get(nativeTurnId);
+    if (known === undefined) {
+      this.servedModelByTurn.set(nativeTurnId, modelId);
+      while (this.servedModelByTurn.size > SERVED_MODEL_TURNS_KEPT) {
+        const oldest = this.servedModelByTurn.keys().next().value;
+        if (oldest === undefined) break;
+        this.servedModelByTurn.delete(oldest);
+      }
+      return;
+    }
+    if (known !== modelId) this.servedModelByTurn.set(nativeTurnId, null);
+  }
+
   private onTokenUsage(params: Record<string, unknown>): void {
     const nativeTurnId = typeof params.turnId === "string" ? params.turnId : undefined;
     if (nativeTurnId === undefined) return;
+    this.noteServedModel(nativeTurnId, params.modelId);
     const breakdown = toTokenUsage(params.usage);
     const promptTokens = typeof params.promptTokens === "number" ? params.promptTokens : undefined;
     const totalTokens = typeof params.totalTokens === "number" ? params.totalTokens : undefined;

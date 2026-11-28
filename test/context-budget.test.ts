@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,7 +14,7 @@ import {
   priorTokens,
   type CacheShareStep,
 } from "../src/context-budget.js";
-import type { MuseNotification } from "../src/host.js";
+import type { MuseNotification, NotificationSink } from "../src/host.js";
 import { HEADERS, MuseLanguageModel } from "../src/language-model.js";
 import {
   FALLBACK_CONTEXT_LIMIT,
@@ -449,32 +449,45 @@ interface RecordedCommand {
   params: Record<string, unknown>;
 }
 
-function fakeHost(commands: RecordedCommand[]): SessionHost {
+/** A session host double that routes real MSP notifications to its sink. */
+interface FakeHost extends SessionHost {
+  /** Deliver a notification exactly as the host transport would. */
+  emit(notification: MuseNotification): void;
+}
+
+function fakeHost(commands: RecordedCommand[]): FakeHost {
   let counter = 0;
+  let turns = 0;
+  let sink: NotificationSink | undefined;
   return {
     connection: {
       mintCommandId: () => `cmd-${counter++}`,
       command: async (method: string, params: Record<string, unknown>) => {
         commands.push({ method, params });
-        if (method === "turn/start") return { turnId: "native-turn" };
+        if (method === "turn/start") return { turnId: `native-turn-${++turns}` };
         if (method === "session/start") {
           return { session: { sessionId: `native-${counter}`, modelId: "muse-spark-1.3" } };
         }
         return {};
       },
     },
-    registerSink: () => {},
-    unregisterSink: () => {},
+    registerSink: (value) => {
+      sink = value;
+    },
+    unregisterSink: () => {
+      sink = undefined;
+    },
+    emit: (notification) => sink?.handleNotification(notification),
   };
 }
 
-function request(prompt: unknown[]): LanguageModelV3CallOptions {
+function request(prompt: unknown[], sessionID = "oc"): LanguageModelV3CallOptions {
   return {
     prompt,
     tools: [{ type: "function", name: "lookup", inputSchema: { type: "object" } }],
     headers: {
       [HEADERS.kind]: "primary",
-      [HEADERS.session]: "oc",
+      [HEADERS.session]: sessionID,
       [HEADERS.directory]: "/tmp",
     },
   } as unknown as LanguageModelV3CallOptions;
@@ -484,14 +497,18 @@ function harness(): {
   readonly registry: MuseSessionRegistry;
   readonly model: MuseLanguageModel;
   readonly sessions: MuseHarnessSession[];
+  readonly hosts: FakeHost[];
 } {
   const commands: RecordedCommand[] = [];
   const sessions: MuseHarnessSession[] = [];
+  const hosts: FakeHost[] = [];
   const adapter = {
     listModels: async () => [],
     openSession: async (input: { sessionId: string; cwd: string; model?: string | null }) => {
+      const host = fakeHost(commands);
+      hosts.push(host);
       const session = MuseHarnessSession.fromNativeSession(
-        fakeHost(commands),
+        host,
         { sessionId: input.sessionId, cwd: input.cwd, model: input.model ?? null },
         `native-${sessions.length}`,
       );
@@ -508,7 +525,7 @@ function harness(): {
     registry,
     "muse",
   );
-  return { registry, model, sessions };
+  return { registry, model, sessions, hosts };
 }
 
 function contextUsage(session: MuseHarnessSession, usedTokens: number, windowTokens: number): void {
@@ -520,10 +537,10 @@ function contextUsage(session: MuseHarnessSession, usedTokens: number, windowTok
 }
 
 /** Finish the first turn so the same native session can start the next one. */
-function completeTurn(session: MuseHarnessSession): void {
-  session.handleNotification({
+function completeTurn(host: FakeHost, turnId: string): void {
+  host.emit({
     method: "turn/completed",
-    params: { turnId: "native-turn", terminal: "completed" },
+    params: { turnId, sessionId: "native-0", terminal: "completed" },
   });
 }
 
@@ -534,9 +551,9 @@ const second = { role: "user", content: [{ type: "text", text: "second" }] };
 
 describe("budget admission on the request path", () => {
   test("a host snapshot is used and recorded on the step stats", async () => {
-    const { registry, model, sessions } = harness();
+    const { registry, model, sessions, hosts } = harness();
     await model.doStream(request([system, first]));
-    completeTurn(sessions[0] as MuseHarnessSession);
+    completeTurn(hosts[0] as FakeHost, "native-turn-1");
     await new Promise((resolve) => setTimeout(resolve, 5));
     contextUsage(sessions[0] as MuseHarnessSession, 10_000, 100_000);
 
@@ -552,9 +569,9 @@ describe("budget admission on the request path", () => {
   });
 
   test("a step with no output room is refused before dispatch", async () => {
-    const { model, sessions } = harness();
+    const { model, sessions, hosts } = harness();
     await model.doStream(request([system, first]));
-    completeTurn(sessions[0] as MuseHarnessSession);
+    completeTurn(hosts[0] as FakeHost, "native-turn-1");
     await new Promise((resolve) => setTimeout(resolve, 5));
     // 50k window, 44k used leaves 6k: below the 8,192 reserve, but under the
     // 90% pressure threshold, so no rebuild hides the snapshot.
@@ -563,5 +580,315 @@ describe("budget admission on the request path", () => {
     await expect(model.doStream(request([system, first, ack, second]))).rejects.toThrow(
       /no room for output/,
     );
+  });
+});
+
+// --------------------------------------- served-model attribution (T8 wiring)
+
+/**
+ * The real `SessionTokenUsageParams` shape (`msp.d.ts:3000`). The session
+ * reads `modelId` from here; `usage.cacheReadTokens` becomes the row's
+ * `cached` counter and `promptTokens` its `input`.
+ */
+function usageFrame(input: {
+  turnId: string;
+  modelId: string | null;
+  promptTokens: number;
+  cachedTokens: number;
+}): MuseNotification {
+  const outputTokens = 10;
+  return {
+    method: "session/tokenUsage",
+    params: {
+      sessionId: "native-0",
+      turnId: input.turnId,
+      modelId: input.modelId,
+      promptTokens: input.promptTokens,
+      totalTokens: input.promptTokens + outputTokens,
+      usage: {
+        inputTokens: input.promptTokens,
+        outputTokens,
+        reasoningTokens: 0,
+        cachedTokens: 0,
+        cacheReadTokens: input.cachedTokens,
+        cacheWriteTokens: 0,
+      },
+      cumulative: { cost: { usd: 0 } },
+      viewCursor: "v1",
+      sourceRange: {
+        first: { id: "rec-1", sequence: 1 },
+        last: { id: "rec-1", sequence: 1 },
+        stream: { id: "native-0", kind: "session" },
+      },
+    },
+  };
+}
+
+/** The raw `turn/completed` usage fallback shape, with no served model on it. */
+function inlineUsage(promptTokens: number, cachedTokens: number): Record<string, unknown> {
+  return {
+    inputTokens: promptTokens,
+    outputTokens: 10,
+    reasoningTokens: 0,
+    cachedTokens,
+  };
+}
+
+const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 10));
+
+/**
+ * A prompt with assistant/user history, which a fresh native session seeds in
+ * full. A lone user message is a delta by design (`decideHistory`), so it
+ * cannot produce the full-seed rows this estimator samples.
+ */
+const withHistory = [system, first, ack, second];
+
+/** Read the turn rows once the async ledger append has landed. */
+async function waitForRows(
+  env: NodeJS.ProcessEnv,
+  count: number,
+): Promise<Array<Record<string, unknown>>> {
+  const path = ledgerPath(new Date(), env);
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    try {
+      const rows = readFileSync(path, "utf8")
+        .split("\n")
+        .filter((line) => line.trim().length > 0)
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .filter((row) => typeof row.type !== "string");
+      if (rows.length >= count) return rows;
+    } catch {
+      // Not written yet (or a torn tail); retry.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error(`expected ${count} ledger rows at ${path}`);
+}
+
+/** Run one real step and finish its turn, optionally reporting a model. */
+async function runServedTurn(
+  h: ReturnType<typeof harness>,
+  prompt: unknown[],
+  sessionID: string,
+  frame: MuseNotification | null,
+  fallbackUsage?: Record<string, unknown>,
+): Promise<void> {
+  await h.model.doStream(request(prompt, sessionID));
+  const host = h.hosts[h.hosts.length - 1] as FakeHost;
+  const turnId = `native-turn-${h.hosts.length}`;
+  if (frame !== null) host.emit(frame);
+  host.emit({
+    method: "turn/completed",
+    params: {
+      turnId,
+      sessionId: "native-0",
+      terminal: "completed",
+      ...(fallbackUsage === undefined ? {} : { usage: fallbackUsage }),
+    },
+  });
+  await tick();
+}
+
+describe("served-model attribution on the request path", () => {
+  let env: NodeJS.ProcessEnv;
+  let previousState: string | undefined;
+  let previousNodeEnv: string | undefined;
+
+  beforeEach(() => {
+    const dir = mkdtempSync(join(tmpdir(), "muse-t8-served-"));
+    dirs.push(dir);
+    previousState = process.env.XDG_STATE_HOME;
+    previousNodeEnv = process.env.NODE_ENV;
+    process.env.XDG_STATE_HOME = dir;
+    // `bun test` sets NODE_ENV=test, and `appendUsage` deliberately skips the
+    // fold there. These tests exercise the real append path, so opt out.
+    process.env.NODE_ENV = "e2e-served";
+    env = { XDG_STATE_HOME: dir };
+  });
+
+  afterEach(() => {
+    if (previousState === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previousState;
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousNodeEnv;
+  });
+
+  test("the row takes the model its own completion reported, not the alias", async () => {
+    const h = harness();
+    await runServedTurn(
+      h,
+      withHistory,
+      "oc",
+      usageFrame({
+        turnId: "native-turn-1",
+        modelId: "muse-served-x",
+        promptTokens: 1_000,
+        cachedTokens: 900,
+      }),
+    );
+
+    const [row] = await waitForRows(env, 1);
+    expect(row?.prefixKey).toMatchObject({
+      modelRequested: "muse-spark-1.3",
+      modelServed: "muse-served-x",
+    });
+    expect(row).toMatchObject({ input: 1_000, cached: 900, ratio: 0.9, ratioSource: "seed" });
+  });
+
+  test("a pre-schema null modelId leaves the first turn honestly null", async () => {
+    const h = harness();
+    await runServedTurn(
+      h,
+      withHistory,
+      "oc",
+      usageFrame({
+        turnId: "native-turn-1",
+        modelId: null,
+        promptTokens: 1_000,
+        cachedTokens: 900,
+      }),
+    );
+
+    expect(h.sessions[0]?.servedModelForTurn("native-turn-1")).toBeNull();
+    const [row] = await waitForRows(env, 1);
+    expect(row?.prefixKey).toMatchObject({ modelServed: null });
+    expect(row).toMatchObject({ ratio: CACHE_SHARE_PRIOR, ratioSource: "prior" });
+  });
+
+  test("a same-model sequence produces an EWMA row on the real append path", async () => {
+    const firstRun = harness();
+    await runServedTurn(
+      firstRun,
+      withHistory,
+      "oc-a",
+      usageFrame({
+        turnId: "native-turn-1",
+        modelId: "muse-spark-1.3",
+        promptTokens: 1_000,
+        cachedTokens: 900,
+      }),
+    );
+    const secondRun = harness();
+    await runServedTurn(
+      secondRun,
+      withHistory,
+      "oc-b",
+      usageFrame({
+        turnId: "native-turn-1",
+        modelId: "muse-spark-1.3",
+        promptTokens: 9_000,
+        cachedTokens: 5_400,
+      }),
+    );
+
+    const rows = await waitForRows(env, 2);
+    expect(rows.map((row) => [row.ratioSource, row.ratio])).toEqual([
+      ["seed", 0.9],
+      ["ewma", 0.6230769230769231],
+    ]);
+    const prefixes = rows.map((row) => row.prefixKey as Record<string, unknown>);
+    // Same served model and layer hashes: one epoch, so the second row folds.
+    expect(prefixes[0]?.modelServed).toBe("muse-spark-1.3");
+    expect(prefixes[1]?.modelServed).toBe("muse-spark-1.3");
+    expect(prefixes[0]?.toolsHash).toBe(prefixes[1]?.toolsHash);
+    expect(prefixes[0]?.systemHash).toBe(prefixes[1]?.systemHash);
+  });
+
+  test("a reported model switch seeds a new epoch instead of blending", async () => {
+    const firstRun = harness();
+    await runServedTurn(
+      firstRun,
+      withHistory,
+      "oc-a",
+      usageFrame({
+        turnId: "native-turn-1",
+        modelId: "muse-spark-1.3",
+        promptTokens: 1_000,
+        cachedTokens: 900,
+      }),
+    );
+    const secondRun = harness();
+    await runServedTurn(
+      secondRun,
+      withHistory,
+      "oc-b",
+      usageFrame({
+        turnId: "native-turn-1",
+        modelId: "muse-spark-2",
+        promptTokens: 1_000,
+        cachedTokens: 500,
+      }),
+    );
+
+    const rows = await waitForRows(env, 2);
+    expect(rows[1]?.prefixKey).toMatchObject({
+      modelRequested: "muse-spark-1.3",
+      modelServed: "muse-spark-2",
+    });
+    // The new model's own share, not the prior epoch's 0.9.
+    expect(rows[1]).toMatchObject({ ratio: 0.5, ratioSource: "seed" });
+  });
+
+  test("a turn with no usage event keeps the prior instead of borrowing a model", async () => {
+    const h = harness();
+    await runServedTurn(h, withHistory, "oc", null, inlineUsage(1_000, 900));
+
+    expect(h.sessions[0]?.servedModelForTurn("native-turn-1")).toBeNull();
+    const [row] = await waitForRows(env, 1);
+    expect(row?.prefixKey).toMatchObject({ modelServed: null });
+    expect(row).toMatchObject({ ratio: CACHE_SHARE_PRIOR, ratioSource: "prior" });
+  });
+
+  test("a usage event after the terminal never backfills that row", async () => {
+    const h = harness();
+    await runServedTurn(h, withHistory, "oc", null, inlineUsage(1_000, 900));
+
+    const [row] = await waitForRows(env, 1);
+    expect(row?.prefixKey).toMatchObject({ modelServed: null });
+
+    // The host finally names the model, but the row is already written and is
+    // not rewritten: a late hint is not measured identity for that turn.
+    const host = h.hosts[0] as FakeHost;
+    host.emit(
+      usageFrame({
+        turnId: "native-turn-1",
+        modelId: "muse-spark-late",
+        promptTokens: 1_000,
+        cachedTokens: 900,
+      }),
+    );
+    await tick();
+    expect(h.sessions[0]?.servedModelForTurn("native-turn-1")).toBe("muse-spark-late");
+
+    const rows = await waitForRows(env, 1);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.prefixKey).toMatchObject({ modelServed: null });
+    expect(rows[0]).toMatchObject({ ratio: CACHE_SHARE_PRIOR, ratioSource: "prior" });
+  });
+
+  test("restarting a session does not attribute the old model to a new turn", async () => {
+    const firstRun = harness();
+    await runServedTurn(
+      firstRun,
+      withHistory,
+      "oc",
+      usageFrame({
+        turnId: "native-turn-1",
+        modelId: "muse-spark-old",
+        promptTokens: 1_000,
+        cachedTokens: 900,
+      }),
+    );
+    const [firstRow] = await waitForRows(env, 1);
+    expect(firstRow?.prefixKey).toMatchObject({ modelServed: "muse-spark-old" });
+
+    // A fresh process: new registry, new native session, same ledger.
+    const secondRun = harness();
+    await runServedTurn(secondRun, withHistory, "oc", null, inlineUsage(1_000, 900));
+
+    expect(secondRun.sessions[0]?.servedModelForTurn("native-turn-1")).toBeNull();
+    const rows = await waitForRows(env, 2);
+    expect(rows[1]?.prefixKey).toMatchObject({ modelServed: null });
+    expect(rows[1]).toMatchObject({ ratio: CACHE_SHARE_PRIOR, ratioSource: "prior" });
   });
 });

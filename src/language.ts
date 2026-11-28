@@ -18,6 +18,11 @@ export interface LanguageSession extends HarnessSession {
   /** Native session id, used for resume and persistence. */
   readonly nativeSessionId: string;
   readonly contextUsage: ContextUsage | null;
+  /**
+   * The effective model a native turn's own completions reported, or null when
+   * unreported, ambiguous, or unknown. Measured identity, never the alias.
+   */
+  servedModelForTurn(nativeTurnId: string): string | null;
   /** How the native id was obtained, when the adapter distinguishes it. */
   readonly resumeOutcome?: "started" | "resumed" | "resume_fallback";
   /** True once the host died under this session; it cannot serve a turn again. */

@@ -675,10 +675,12 @@ export class MuseLanguageModel implements LanguageModelV3 {
     const preambleHash = preamble.length > 0 ? sha256(preamble) : null;
     const prefixKey = {
       modelRequested: this.modelId,
-      // Not observable on this wire today. `session/tokenUsage.modelId`
-      // (`msp.d.ts:3007`) carries the served model; T8 pipes it here. A
-      // requested id standing in for a served one is a false claim, so record
-      // the gap instead of guessing.
+      // The host reports the effective model per completion on
+      // `session/tokenUsage` (`msp.d.ts:3007`), which arrives after this step
+      // is prepared. The registry fills `modelServed` from that same step's
+      // turn when it writes the row; this placeholder is never the requested
+      // id in disguise, because a requested id standing in for a served one is
+      // a false claim.
       modelServed: null,
       toolsHash: seedSettings.tools,
       systemHash,
