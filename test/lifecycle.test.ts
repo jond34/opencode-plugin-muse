@@ -2459,13 +2459,13 @@ describe("ledger rows", () => {
      *
      * Rows are appended best-effort, and a finish that lands late can append a
      * duplicate carrying the previous step's fields, so a row's position is not
-     * its identity. Tests name the row they mean and take the last match.
+     * its identity. Tests name the row they mean by a field and take the last
+     * match; no caller selects by position.
      */
     async function row(
       directory: string,
       session: string,
-      match: (row: Record<string, unknown>) => boolean = () => true,
-      pick: "first" | "last" = "last",
+      match: (row: Record<string, unknown>) => boolean,
     ): Promise<Record<string, unknown>> {
       const file = join(
         directory,
@@ -2484,7 +2484,7 @@ describe("ledger rows", () => {
                 entry.sessionID === session &&
                 match(entry),
             );
-          if (found.length > 0) return pick === "first" ? found[0]! : found[found.length - 1]!;
+          if (found.length > 0) return found[found.length - 1]!;
         } catch {
           // Not written yet.
         }
@@ -2524,7 +2524,11 @@ describe("ledger rows", () => {
           second = await model.doStream(request(toolPrompt(" "), session));
           complete(registry.peek(session)?.muse, "m2");
 
-          const before = await row(directory, session, () => true, "first");
+          // The baseline is the row that recorded the first identity in this
+          // session: `reconciled` means no previous hash existed to compare
+          // against. Selecting it by that field, not by position, is what keeps
+          // a finish that lands late from being read as the baseline.
+          const before = await row(directory, session, (entry) => entry.seedBasis === "reconciled");
           const after = await row(directory, session, (entry) => entry.seedReason === "tool_rewrite");
           expect(before.seedHash).toMatch(/^[0-9a-f]{64}$/);
           expect(before.seedBasis).toBe("reconciled");
@@ -2556,7 +2560,7 @@ describe("ledger rows", () => {
           second = await model.doStream(request(toolPrompt("record 43"), session));
           complete(registry.peek(session)?.muse, "m2");
 
-          const before = await row(directory, session, () => true, "first");
+          const before = await row(directory, session, (entry) => entry.seedBasis === "reconciled");
           const after = await row(directory, session, (entry) => entry.seedReason === "tool_rewrite");
           expect(after).toMatchObject({
             seed: "full",
