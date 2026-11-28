@@ -556,8 +556,9 @@ function buildLevel(
  * The limit is shared by every body, so a single huge result cannot starve the
  * rest. Bodies shorter than the limit are not touched at all — clipping a
  * 10-character body to make room for an 80-character marker would cost more
- * than it saves. The descent is bounded; if it cannot reach the budget, level 1
- * reports failure and the ladder moves on.
+ * than it saves. The descent is bounded; if it cannot reach the budget, the
+ * boundary sweep below decides existence exactly. Only then does level 1 report
+ * failure and the ladder move on.
  */
 function fitTight(
   layout: Layout,
@@ -572,7 +573,7 @@ function fitTight(
     const selection = buildLevel(1, layout, noteText, limit, maxBody, reader);
     const size = sizeOf(selection.parts);
     if (size <= budget) return selection;
-    if (limit === 0) return undefined;
+    if (limit === 0) break;
     const deficit = size - budget;
     const shrinkable = bodies.filter((unit) => unit.bodyChars > limit).length;
     if (shrinkable === 0) {
@@ -585,6 +586,36 @@ function fitTight(
       continue;
     }
     limit = Math.max(0, limit - Math.max(1, Math.ceil(deficit / shrinkable)));
+  }
+  // The descent is bounded and its step is a guess, so it can expire a few
+  // characters beside a feasible limit. Size is not monotone in the limit:
+  // crossing below a body's length adds a whole marker to save one character.
+  // It is, however, nondecreasing between two body lengths: every clipped body
+  // gains one kept character while its marker can only lose a digit. So the
+  // limits split into intervals keyed by the body lengths, feasibility is
+  // monotone inside each, and a binary search over the intervals finds the
+  // largest fitting limit exactly — instead of leaving a gap in the ladder.
+  const edges = new Set<number>([0]);
+  for (const unit of bodies) {
+    if (unit.bodyChars <= maxBody) edges.add(unit.bodyChars);
+  }
+  const limits = [...edges].sort((a, b) => a - b);
+  for (let index = limits.length - 1; index >= 0; index -= 1) {
+    const left = limits[index]!;
+    const right = index + 1 < limits.length ? limits[index + 1]! - 1 : maxBody;
+    if (right < left) continue;
+    if (sizeOf(buildLevel(1, layout, noteText, left, maxBody, reader).parts) > budget) continue;
+    let lo = left;
+    let hi = right;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (sizeOf(buildLevel(1, layout, noteText, mid, maxBody, reader).parts) <= budget) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return buildLevel(1, layout, noteText, lo, maxBody, reader);
   }
   return undefined;
 }

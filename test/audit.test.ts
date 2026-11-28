@@ -386,11 +386,19 @@ describe("E10: audit(render).ok over generated prompts", () => {
     expect(audit(threeMessages)).toEqual({ ok: true, failures: [] });
   });
 
-  test("a level-2 result stub carries marker characters, so the audit passes", () => {
+  test("a render with two losses carries marker characters, so the audit passes", () => {
     // Lease 8 counterexample, 2026-11-28: when the only losses are result
     // stubs, `blockMarkers` rose but the stub sentence was counted as framing,
     // so `markerChars` stayed 0 and a valid render failed `audit()`. The stub
     // is the in-band disclosure and must count as marker text.
+    //
+    // Lease L2, 2026-11-28: with level-1 feasibility exact (fitTight's boundary
+    // sweep), the ladder no longer reaches level 2 for this shape. A level-1
+    // clip marker is ~58 chars per clipped body, well under a result stub
+    // (151-349 chars), and in 14,997 sampled anchor layouts level 1 was never
+    // larger than level 2 at the same seam, so level 1 is tried first and
+    // wins. The prompt and cap are kept: they still produce two simultaneous
+    // losses, now at level 1.
     const call = (id: string) => ({
       role: "assistant",
       content: [{ type: "tool-call", toolCallId: id, toolName: "lookup", input: { q: id } }],
@@ -421,10 +429,10 @@ describe("E10: audit(render).ok over generated prompts", () => {
       ]),
       { maxTotalChars: 1210 },
     );
-    expect(render.level).toBe(2);
+    expect(render.level).toBe(1);
     expect(render.markers).toBe(2);
     expect(render.markerChars).toBeGreaterThan(0);
-    expect(render.text).toContain("[omitted: the tool result");
+    expect(render.text).toContain("[truncated: ");
     expect(audit(render)).toEqual({ ok: true, failures: [] });
   });
 

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import fc from "fast-check";
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
+import { audit } from "../src/audit.js";
 import {
   MISSING_RESULT_SENTINEL,
   renderTranscriptDetailed,
@@ -665,6 +666,66 @@ describe("L4b: truncated means loss, and the ledger names the turns that lost by
     expect(ledger[0]!.action).toBe("clipped");
     expect(ledger[0]!.chars).toBe(rendered.omittedBodyChars);
     expect(rendered.truncated).toBe(true);
+  });
+});
+
+/**
+ * T1: the ladder degrades with the budget, so a larger cap never selects a
+ * more destructive level.
+ *
+ * Lease 8 anomaly 4 (2026-11-28): the compact two-turn prompt below selected
+ * level 1 at cap 809 and level 3 at 813. `fitTight`'s 24-step descent expired
+ * at limit 17 (814 chars) one step above the feasible window, so level 1
+ * reported failure while a level-1 render at limit 16 (813 chars) and limit 12
+ * (809 chars) existed. The cap sweep pins the property, not the arithmetic.
+ */
+describe("T1: level is monotone in the cap", () => {
+  const COMPACT = asPrompt([
+    user("q".repeat(35)),
+    call("c0_0"),
+    result("c0_0", ""),
+    call("c0_1"),
+    result("c0_1", " ".repeat(4000)),
+    call("c0_2"),
+    result("c0_2", "é".repeat(375)),
+    user("u0"),
+    call("c1_0"),
+    result("c1_0", "é".repeat(700)),
+    call("c1_1"),
+    result("c1_1", "é".repeat(3000)),
+    call("c1_2"),
+    result("c1_2", "é".repeat(1500)),
+    user("u5"),
+  ]);
+
+  test(
+    "a dense cap sweep never raises the level when the budget grows",
+    () => {
+      let previous = 4;
+      for (let cap = 0; cap <= 3_000; cap += 1) {
+        const rendered = renderTranscriptDetailed(COMPACT, { maxTotalChars: cap });
+        const level = rendered.level ?? 4;
+        expect(level).toBeLessThanOrEqual(previous);
+        expect(rendered.text.length).toBeLessThanOrEqual(cap);
+        expect(audit(rendered)).toEqual({ ok: true, failures: [] });
+        previous = level;
+      }
+      // The sweep has to reach both ends of the ladder, or it proves nothing.
+      expect(previous).toBe(0);
+    },
+    30_000,
+  );
+
+  test("the 809/813 boundary stays on one level", () => {
+    const at809 = renderTranscriptDetailed(COMPACT, { maxTotalChars: 809 });
+    const at813 = renderTranscriptDetailed(COMPACT, { maxTotalChars: 813 });
+    expect(at809.level).toBe(1);
+    expect(at813.level).toBe(1);
+    // The boundary sweep returns the largest fitting limit, so the larger cap
+    // is not just the same render: it uses the extra four characters.
+    expect(at813.text.length).toBe(813);
+    expect(at813.toolBlocks).toBeGreaterThan(0);
+    expect(audit(at813)).toEqual({ ok: true, failures: [] });
   });
 });
 
