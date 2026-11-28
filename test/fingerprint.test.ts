@@ -8,8 +8,10 @@ import {
   promptContainsCompactionFingerprint,
   reconcileTranscript,
   seedIdentity,
+  sha256,
   stableStringify,
 } from "../src/fingerprint.js";
+import { renderTranscriptDetailed } from "../src/transcript.js";
 
 const asPrompt = (messages: unknown[]): LanguageModelV3Prompt =>
   messages as unknown as LanguageModelV3Prompt;
@@ -339,5 +341,71 @@ describe("divergent duplicate tool ids change the chain", () => {
       "tool-result:t1:lookup:ok:7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed",
       "a27456caca9c1e08f40a10447e67388c0324629285a0b12a0a863c309b978e2b",
     ]);
+  });
+});
+
+/**
+ * B7/B8: the chain excludes system text by design.
+ *
+ * That is only safe if the seed identity moves instead. `doStream` folds
+ * `settings.system` into `seedIdentity`, so a changed or reordered system
+ * message produces the same chain (`"same"`) but a different seed. These two
+ * cases pin the compensation: without it, a system change would ship a delta
+ * and leave the native session holding the old directive.
+ */
+describe("system changes are compensated by the seed identity, not the chain", () => {
+  const settingsFor = (systemText: string) => ({
+    effort: "",
+    toolChoice: "auto",
+    tools: "tools",
+    system: sha256(systemText),
+    preamble: "",
+  });
+  const identity = (prompt: LanguageModelV3Prompt, systemText: string) =>
+    seedIdentity({
+      rendered: renderTranscriptDetailed(prompt).text,
+      model: "muse-spark-1.3",
+      settings: settingsFor(systemText),
+    });
+
+  test("B7: different system text keeps the chain and moves the render and identity", () => {
+    const oneSystem = (system: string) =>
+      asPrompt([
+        { role: "system", content: system },
+        user("hello"),
+        assistant("ok"),
+        user("continue"),
+      ]);
+    const before = oneSystem("You are terse.");
+    const after = oneSystem("You are verbose.");
+
+    expect(fingerprintTranscript(before)).toEqual(fingerprintTranscript(after));
+    expect(renderTranscriptDetailed(before).text).toContain("You are terse.");
+    expect(renderTranscriptDetailed(after).text).toContain("You are verbose.");
+    expect(renderTranscriptDetailed(before).text).not.toBe(
+      renderTranscriptDetailed(after).text,
+    );
+    expect(identity(before, "You are terse.")).not.toBe(identity(after, "You are verbose."));
+  });
+
+  test("B8: reordered system messages keep the chain and move the render and identity", () => {
+    const messages = (first: string, second: string) =>
+      asPrompt([
+        { role: "system", content: first },
+        { role: "system", content: second },
+        user("hello"),
+        assistant("ok"),
+        user("continue"),
+      ]);
+    const before = messages("first directive", "second directive");
+    const after = messages("second directive", "first directive");
+
+    expect(fingerprintTranscript(before)).toEqual(fingerprintTranscript(after));
+    expect(renderTranscriptDetailed(before).text).not.toBe(
+      renderTranscriptDetailed(after).text,
+    );
+    expect(identity(before, "first directive\n\nsecond directive")).not.toBe(
+      identity(after, "second directive\n\nfirst directive"),
+    );
   });
 });
