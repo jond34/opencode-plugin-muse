@@ -3167,6 +3167,10 @@ describe("journal recovery at doStream", () => {
       const text = turnText(hosts);
       expect(text.split("OUTCOME UNKNOWN").length - 1).toBe(1);
       expect(text).toContain(OUTCOME_UNKNOWN_TEXT);
+      // The synthesized result carries an unknown status, not `ok`: a
+      // non-empty synthetic body must not read as a successful tool result.
+      expect(text).toContain('id="muse_tool_1" name="lookup" status="unknown"');
+      expect(text).not.toContain('status="ok"');
       // Nothing closed the call, and the prompt notice is not a result.
       expect(seeded.journal.read().rows.some((row) => row.phase === "DONE")).toBe(false);
       expect(seeded.journal.unresolved()).toHaveLength(1);

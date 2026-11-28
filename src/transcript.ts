@@ -43,6 +43,13 @@ export interface RenderOptions {
   readonly maxTotalChars?: number;
   /** The seam the previous render chose, so this one can reuse it. */
   readonly previous?: RenderMemory;
+  /**
+   * Result ids whose output this process synthesized because the outcome is
+   * unknown. Their status is `unknown` even when the synthetic body is
+   * non-empty: an `ok` header would contradict the body and claim a result the
+   * tool never produced.
+   */
+  readonly unknownToolResultIds?: ReadonlySet<string>;
 }
 
 const DEFAULT_MAX_TOOL_RESULT_CHARS = 8_000;
@@ -529,6 +536,7 @@ interface PendingTurn {
 function buildTurns(
   prompt: LanguageModelV3Prompt,
   maxBody: number,
+  unknownToolResultIds?: ReadonlySet<string>,
 ): { turns: PlanTurn[]; headTurn: number } {
   const turns: PendingTurn[] = [];
   let units: PendingUnit[] = [];
@@ -568,7 +576,10 @@ function buildTurns(
     const rawId = typeof record.toolCallId === "string" ? record.toolCallId : "";
     const name = typeof record.toolName === "string" ? record.toolName : "";
     const output = record.output;
-    const status = toolResultStatus(output);
+    // A synthesized unknown result keeps the `unknown` status the tool never
+    // supplied. Checking the raw id is enough: recovery injects one result per
+    // unresolved call, so the id cannot also be an alias target.
+    const status = unknownToolResultIds?.has(rawId) ? "unknown" : toolResultStatus(output);
     const raw = toolResultText(output);
     const signature = `${status}\u0000${raw}`;
     let id = rawId;
@@ -672,7 +683,7 @@ function kindOf(blockMarkers: number, gapMarkers: number): TruncationKind {
 function renderWithPlan(prompt: LanguageModelV3Prompt, options: RenderOptions): TranscriptRender {
   const maxBody = Math.max(0, options.maxToolResultChars ?? DEFAULT_MAX_TOOL_RESULT_CHARS);
   const budget = Math.max(0, options.maxTotalChars ?? DEFAULT_MAX_TOTAL_CHARS);
-  const { turns, headTurn } = buildTurns(prompt, maxBody);
+  const { turns, headTurn } = buildTurns(prompt, maxBody, options.unknownToolResultIds);
   if (turns.length === 0) return EMPTY_RENDER;
   const plan = planRender({
     turns,

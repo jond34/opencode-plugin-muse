@@ -272,6 +272,9 @@ export class MuseLanguageModel implements LanguageModelV3 {
     // OpenCode actually sent, so a synthetic message can never shift an index
     // or become part of the stored reconciliation chain.
     let renderPrompt: LanguageModelV3Prompt = options.prompt;
+    // Result ids whose body this process synthesized; the renderer labels them
+    // `unknown` rather than `ok`, so the header cannot contradict the text.
+    const unknownResultIds = new Set<string>();
     const journal = this.registry.journalFor(sessionID);
     if (journal !== undefined) {
       const unresolved = journal
@@ -280,6 +283,7 @@ export class MuseLanguageModel implements LanguageModelV3 {
       if (unresolved.length > 0) {
         const recovery = recoverOutcomes(options.prompt, unresolved);
         for (const call of recovery.completed) journal.done(call, "prompt");
+        for (const id of recovery.injected) unknownResultIds.add(id);
         renderPrompt = recovery.prompt;
       }
     }
@@ -415,7 +419,10 @@ export class MuseLanguageModel implements LanguageModelV3 {
         images: allImages(options.prompt),
       });
     const probeSeedIdentity = (): { identity: string; chars: number } => {
-      const probe = this.render(renderPrompt, { previous: live.renderMemory });
+      const probe = this.render(renderPrompt, {
+        previous: live.renderMemory,
+        unknownToolResultIds: unknownResultIds,
+      });
       return { identity: seedIdentityFor(probe.text), chars: probe.text.length };
     };
     // A native checkpoint already holds the history. Rebuilding it here would
@@ -531,7 +538,10 @@ export class MuseLanguageModel implements LanguageModelV3 {
         seedFull = decision.mode === "full";
         seedReason = decision.reason;
         rendered = seedFull
-          ? this.render(renderPrompt, { previous: live.renderMemory })
+          ? this.render(renderPrompt, {
+              previous: live.renderMemory,
+              unknownToolResultIds: unknownResultIds,
+            })
           : EMPTY_RENDER;
         // Hash equality decides `same` here, where the body exists. If this
         // step would replay a transcript the native session already holds byte

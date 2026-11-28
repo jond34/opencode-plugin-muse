@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
+import { audit } from "../src/audit.js";
 import { needsFullSeed } from "../src/language-model.js";
+import { OUTCOME_UNKNOWN_TEXT } from "../src/journal.js";
 import { omissionStub } from "../src/attachments.js";
 import { allImages, latestUserTurn } from "../src/prompt.js";
 import { promptHasHistory, renderTranscript, renderTranscriptDetailed, TOOL_RESULT_RECOVERY } from "../src/transcript.js";
@@ -231,6 +233,21 @@ describe("renderTranscript", () => {
     expect(text).toContain('status="unknown"');
     expect(text).not.toContain('status="ok"');
     expect(text).toContain("(no content was returned)");
+  });
+
+  test("a synthesized unknown result keeps that status on a non-empty body", () => {
+    // Recovery injects a body that starts with OUTCOME UNKNOWN. Without the
+    // option the renderer would label the non-empty text `ok`, which
+    // contradicts the body; the option is the only honest status here.
+    const prompt = asPrompt([
+      call("t1"),
+      result("t1", { type: "text", value: OUTCOME_UNKNOWN_TEXT }),
+    ]);
+    expect(renderTranscriptDetailed(prompt).text).toContain('status="ok"');
+    const forced = renderTranscriptDetailed(prompt, { unknownToolResultIds: new Set(["t1"]) });
+    expect(forced.text).toContain('id="t1" name="lookup" status="unknown"');
+    expect(forced.text).not.toContain('status="ok"');
+    expect(audit(forced).ok).toBe(true);
   });
 
   test("a non-image attachment is named, not dropped", () => {
