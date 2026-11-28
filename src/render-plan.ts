@@ -50,8 +50,27 @@ export interface PlanUnit {
   /** Renderable source characters: 0 for adapter notes and empty bodies. */
   readonly sourceChars: number;
   readonly tool: boolean;
+  /**
+   * Signature of the turn that owns this unit, stamped when the turn is built.
+   * A loss is keyed by this, not by an index: turns are appended, so an index
+   * recorded on one render points at a different turn on the next.
+   */
+  readonly turn: string;
   read(limit: number): UnitRender;
   stub?(): UnitRender;
+}
+
+/**
+ * One turn's loss, as the ledger records it (P-25).
+ *
+ * `chars` is source-body characters, the same quantity `truncated` and
+ * `omittedBodyChars` are defined on. A turn that lost both a clipped body and
+ * a dropped unit gets one entry and the stronger action.
+ */
+export interface Action {
+  readonly turn: string;
+  readonly action: "clipped" | "dropped";
+  readonly chars: number;
 }
 
 export interface PlanTurn {
@@ -109,6 +128,12 @@ export interface PlanResult {
   readonly toolBlocks: number;
   readonly headerRewrites: number;
   readonly budgetUnachievable: boolean;
+  /**
+   * Sparse loss ledger, one entry per turn that lost source bytes, in turn
+   * order. A turn dropped whole is described by `turnsOmitted` and the gap
+   * marker, not here; a lossless render has no entries.
+   */
+  readonly actions: readonly Action[];
   readonly memory: RenderMemory;
 }
 
@@ -258,9 +283,16 @@ export function fittedMarker(
   return compact.slice(0, maxChars);
 }
 
+interface ActionDraft {
+  turn: string;
+  action: "clipped" | "dropped";
+  chars: number;
+}
+
 interface Selection {
   readonly level: Level;
   readonly parts: string[];
+  readonly actions: Map<string, ActionDraft>;
   blockMarkers: number;
   gapMarkers: number;
   charsOmitted: number;
@@ -369,6 +401,28 @@ function layoutFor(
   return { head, tail, gap, gapChars, gapTurns };
 }
 
+/**
+ * Attribute source-body loss to the owning turn, merging per turn (P-25).
+ *
+ * A whole dropped unit is a stronger statement than a clipped prefix, so it
+ * wins the merged entry; the characters still sum, because the turn lost both.
+ */
+function lost(
+  selection: Selection,
+  unit: PlanUnit,
+  action: "clipped" | "dropped",
+  chars: number,
+): void {
+  if (chars <= 0) return;
+  const existing = selection.actions.get(unit.turn);
+  if (existing === undefined) {
+    selection.actions.set(unit.turn, { turn: unit.turn, action, chars });
+    return;
+  }
+  existing.chars += chars;
+  if (action === "dropped") existing.action = "dropped";
+}
+
 function appendUnits(
   selection: Selection,
   units: readonly PlanUnit[],
@@ -397,6 +451,7 @@ function appendUnits(
       const whole = reader.read(unit, maxBody);
       spanChars += whole.text.length;
       spanBody += unit.sourceChars;
+      lost(selection, unit, "dropped", unit.sourceChars);
       if (whole.text.length > 0) selection.blocksDropped += 1;
       spanOpen = true;
       continue;
@@ -415,6 +470,13 @@ function appendUnits(
       selection.framingChars += rendered.framingChars;
     }
     selection.omittedBodyChars += rendered.omittedBodyChars;
+    if (stub !== undefined && rendered === stub) {
+      // A stub keeps a sentence and drops the body: the unit was dropped, not
+      // clipped.
+      lost(selection, unit, "dropped", rendered.omittedBodyChars);
+    } else if (rendered.omittedBodyChars > 0) {
+      lost(selection, unit, "clipped", rendered.omittedBodyChars);
+    }
     if (rendered.omitted > 0) {
       selection.blockMarkers += 1;
       selection.charsOmitted += rendered.omitted;
@@ -438,6 +500,7 @@ function buildLevel(
   const selection: Selection = {
     level,
     parts: [],
+    actions: new Map(),
     blockMarkers: 0,
     gapMarkers: 0,
     charsOmitted: 0,
@@ -574,28 +637,38 @@ function levelFourSelection(
   // results arrive unexplained. If the newest turn has no text, it gets the
   // marker and nothing else.
   const source = new Set(textUnits);
-  const textOf = (units: readonly PlanUnit[]): string[] =>
+  const textOf = (units: readonly PlanUnit[]): Array<{ unit: PlanUnit; text: string }> =>
     units
-      .map((unit) => reader.read(unit, maxBody).text)
-      .filter((text) => text.length > 0);
+      .map((unit) => ({ unit, text: reader.read(unit, maxBody).text }))
+      .filter((pair) => pair.text.length > 0);
   // H3: clip each unit, then join. Clipping the join would hide which unit
   // paid for the loss and would split a grapheme at a separator boundary.
-  const newestTexts = textOf([...source]);
+  const newestPairs = textOf([...source]);
+  const newestTexts = newestPairs.map((pair) => pair.text);
   const newestText = newestTexts.join("\n\n");
   const headUnits =
     headTurn !== last && turns[headTurn] !== undefined
       ? turns[headTurn]!.units.filter((unit) => unit.kind === "text")
       : [];
-  const headTexts = textOf(headUnits);
+  const headPairs = textOf(headUnits);
+  const headTexts = headPairs.map((pair) => pair.text);
   const headText = headTexts.join("\n\n");
 
   const clipTexts = (
-    texts: readonly string[],
+    pairs: readonly { unit: PlanUnit; text: string }[],
     room: number,
-  ): { text: string; keptChars: number; framingChars: number; omitted: number } => {
+  ): {
+    text: string;
+    keptChars: number;
+    framingChars: number;
+    omitted: number;
+    losses: Array<{ unit: PlanUnit; action: "clipped" | "dropped"; chars: number }>;
+  } => {
+    const texts = pairs.map((pair) => pair.text);
     const total = texts.reduce((count, text) => count + text.length, 0);
     const separators = 2 * Math.max(0, texts.length - 1);
     const kept: string[] = [];
+    const losses: Array<{ unit: PlanUnit; action: "clipped" | "dropped"; chars: number }> = [];
     let omitted = 0;
     if (total + separators <= room) {
       kept.push(...texts);
@@ -603,10 +676,17 @@ function levelFourSelection(
       // Proportional shares, so one huge unit cannot take every other unit's
       // room. Each unit is clipped on its own grapheme boundaries.
       const denominator = total + separators;
-      for (const text of texts) {
-        const share = Math.max(0, Math.floor((room * text.length) / denominator));
-        const clipped = clip(text, share);
+      for (const pair of pairs) {
+        const share = Math.max(0, Math.floor((room * pair.text.length) / denominator));
+        const clipped = clip(pair.text, share);
         omitted += clipped.omitted;
+        if (clipped.omitted > 0) {
+          losses.push({
+            unit: pair.unit,
+            action: clipped.text.length > 0 ? "clipped" : "dropped",
+            chars: clipped.omitted,
+          });
+        }
         if (clipped.text.length > 0) kept.push(clipped.text);
       }
     } else {
@@ -617,6 +697,7 @@ function levelFourSelection(
       keptChars: kept.reduce((count, text) => count + text.length, 0),
       framingChars: 2 * Math.max(0, kept.length - 1),
       omitted,
+      losses,
     };
   };
 
@@ -641,8 +722,9 @@ function levelFourSelection(
       omittedBody: number;
       keptChars: number;
       framingChars: number;
+      losses: Array<{ unit: PlanUnit; action: "clipped" | "dropped"; chars: number }>;
     } => {
-      const clipped = clipTexts(newestTexts, Math.max(0, roomForText));
+      const clipped = clipTexts(newestPairs, Math.max(0, roomForText));
       // The marker claims wire characters — what the render would have shown —
       // so it agrees with `charsOmitted`. Source-body loss is tracked
       // separately as `omittedBody`, which is what `truncated` is defined on.
@@ -659,6 +741,7 @@ function levelFourSelection(
         omittedBody,
         keptChars: clipped.keptChars,
         framingChars: clipped.framingChars,
+        losses: clipped.losses,
       };
     };
     const certain = dropped.chars > 0 || newestText.length + 2 > available;
@@ -695,9 +778,10 @@ function levelFourSelection(
     const forced = newestText.length + 2 > available;
     if (includeHead && overflow > 0 && !forced) return undefined;
     if (sizeOf(parts) > budget) return undefined;
-    return {
+    const selection: Selection = {
       level: 4,
       parts,
+      actions: new Map(),
       blockMarkers: 0,
       // Consecutive losses are one gap; `truncated` must mean a marker is in
       // the text, so an empty notice (a cap too small to hold it) is not one.
@@ -717,6 +801,10 @@ function levelFourSelection(
       // body was lost.
       budgetUnachievable: state.omitted > 0 && state.notice.length === 0,
     };
+    for (const loss of state.losses) {
+      lost(selection, loss.unit, loss.action, loss.chars);
+    }
+    return selection;
   };
 
   const withHead = headText.length > 0 ? attempt(true) : undefined;
@@ -759,6 +847,30 @@ function seamDropped(
  * the ladder first, because a level change rewrites less of the prefix than
  * dropping a turn does not — see the note in the STATE ledger for T1.
  */
+/**
+ * The ledger in turn order. Selection builds head, gap and tail separately, so
+ * insertion order is not prompt order; sorting by the turn's index restores it
+ * without trusting an index stored on the row.
+ */
+function orderedActions(
+  actions: ReadonlyMap<string, ActionDraft>,
+  turns: readonly PlanTurn[],
+): Action[] {
+  if (actions.size === 0) return [];
+  const order = new Map<string, number>();
+  for (let index = 0; index < turns.length; index += 1) {
+    const signature = turns[index]!.signature;
+    if (!order.has(signature)) order.set(signature, index);
+  }
+  return [...actions.values()]
+    .sort(
+      (a, b) =>
+        (order.get(a.turn) ?? Number.MAX_SAFE_INTEGER) -
+        (order.get(b.turn) ?? Number.MAX_SAFE_INTEGER),
+    )
+    .map((draft) => ({ turn: draft.turn, action: draft.action, chars: draft.chars }));
+}
+
 export function planRender(input: PlanInput): PlanResult {
   const turns = input.turns;
   const budget = Math.max(0, input.budget);
@@ -782,6 +894,7 @@ export function planRender(input: PlanInput): PlanResult {
       toolBlocks: 0,
       headerRewrites: 0,
       budgetUnachievable: false,
+      actions: [],
       memory: { level: 0, anchor: 0, anchorSignature: "" },
     };
   }
@@ -880,6 +993,7 @@ export function planRender(input: PlanInput): PlanResult {
     toolBlocks: selection.toolBlocks,
     headerRewrites: selection.headerRewrites,
     budgetUnachievable: selection.budgetUnachievable,
+    actions: orderedActions(selection.actions, turns),
     memory: {
       level: selection.level,
       anchor,

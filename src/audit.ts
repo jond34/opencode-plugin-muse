@@ -25,9 +25,9 @@ export interface AuditResult {
  *
  * `truncated` is checked against loss (`omittedBodyChars`, `turnsOmitted`), not
  * against markers: a loss that fit no room for a marker is still a loss, and a
- * marker emitted for nothing is not. The renderer does not satisfy this check
- * until L4b; until then `audit()` reports the stale definition rather than
- * hiding it.
+ * marker emitted for nothing is not. The renderer defines the field the same
+ * way, so this check is an independent recomputation from the other counters
+ * rather than a restatement of the renderer's own test.
  */
 export function audit(render: TranscriptRender): AuditResult {
   const failures: string[] = [];

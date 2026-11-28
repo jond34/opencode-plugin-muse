@@ -15,6 +15,7 @@ import {
   fittedMarker,
   marker,
   planRender,
+  type Action,
   type Level,
   type PlanTurn,
   type PlanUnit,
@@ -79,6 +80,7 @@ const EMPTY_RENDER: TranscriptRender = {
   // Present, not absent: a consumer comparing the field to `false` must not
   // see "nothing was lost" as "unknown".
   budgetUnachievable: false,
+  actions: [],
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -159,7 +161,11 @@ export interface TranscriptRender {
   readonly text: string;
   /** Tool call/result blocks that made it into the body. */
   readonly toolBlocks: number;
-  /** True when any omission marker was emitted, at any granularity. */
+  /**
+   * True when bytes or turns were lost, whether or not a marker fit. A starved
+   * cap reads `truncated: true, markers: 0`; a marker for nothing does not make
+   * this true.
+   */
   readonly truncated: boolean;
   /** Markers emitted, one per loss. */
   readonly markers: number;
@@ -207,6 +213,12 @@ export interface TranscriptRender {
   readonly level?: Level;
   /** True when a loss was disclosed into a budget too small to hold it. */
   readonly budgetUnachievable?: boolean;
+  /**
+   * Sparse loss ledger (P-25): one entry per turn that lost source bytes, in
+   * turn order. A turn dropped whole is described by `turnsOmitted` and the
+   * gap marker, not here.
+   */
+  readonly actions?: readonly Action[];
 }
 
 /** Text for a user message, naming any attachment Muse cannot forward. */
@@ -278,7 +290,7 @@ function signatureOf(text: string): string {
   return `${text.length}:${hash.toString(16)}`;
 }
 
-function textUnit(text: string): PlanUnit {
+function textUnit(text: string): PendingUnit {
   return {
     kind: "text",
     bodyChars: text.length,
@@ -295,7 +307,7 @@ function textUnit(text: string): PlanUnit {
   };
 }
 
-function noteUnit(text: string): PlanUnit {
+function noteUnit(text: string): PendingUnit {
   return {
     kind: "note",
     bodyChars: text.length,
@@ -362,7 +374,7 @@ function accounting(
   };
 }
 
-function toolCallUnit(id: string, name: string, body: string, missing = false): PlanUnit {
+function toolCallUnit(id: string, name: string, body: string, missing = false): PendingUnit {
   const open = toolCallOpen(id, name, missing ? "unknown" : undefined);
   // Rewritten once per unit, not once per `read(limit)`: the level-1 descent
   // asks the same unit for up to 24 different prefixes.
@@ -414,7 +426,7 @@ function toolCallUnit(id: string, name: string, body: string, missing = false): 
 export const TOOL_RESULT_RECOVERY =
   "the full output is in this session; re-issuing the call runs the tool again rather than replaying the recorded result";
 
-function toolResultUnit(id: string, name: string, status: string, body: string): PlanUnit {
+function toolResultUnit(id: string, name: string, status: string, body: string): PendingUnit {
   const label = name.length > 0 ? name : "a tool call";
   const open = toolOutputOpen(id, name, status);
   const close = `\n${DATA_REMINDER}\n${TOOL_OUTPUT_CLOSE}`;
@@ -493,6 +505,18 @@ function toolResultUnit(id: string, name: string, status: string, body: string):
 }
 
 /**
+ * A unit before the turn it belongs to has a signature. The signature depends
+ * on the turn's own shape, so it cannot be known when the unit is built; the
+ * turn stamps every unit once its contents are final.
+ */
+type PendingUnit = Omit<PlanUnit, "turn">;
+
+interface PendingTurn {
+  readonly units: PendingUnit[];
+  readonly signature: string;
+}
+
+/**
  * Turn the prompt into eviction units.
  *
  * A turn starts at a user message. Tool calls and results inside a turn are
@@ -504,8 +528,8 @@ function buildTurns(
   prompt: LanguageModelV3Prompt,
   maxBody: number,
 ): { turns: PlanTurn[]; headTurn: number } {
-  const turns: PlanTurn[] = [];
-  let units: PlanUnit[] = [];
+  const turns: PendingTurn[] = [];
+  let units: PendingUnit[] = [];
   let headTurn = -1;
   const seenCalls = new Map<string, string>();
   const seenResults = new Map<string, string>();
@@ -514,8 +538,8 @@ function buildTurns(
     id: string;
     name: string;
     body: string;
-    bucket: PlanUnit[];
-    unit: PlanUnit;
+    bucket: PendingUnit[];
+    unit: PendingUnit;
   }> = [];
   /** Ids of results as rendered, after alias resolution. */
   const resultIds = new Set<string>();
@@ -626,7 +650,14 @@ function buildTurns(
     if (index < 0) continue;
     call.bucket[index] = toolCallUnit(call.id, call.name, call.body, true);
   }
-  return { turns, headTurn: headTurn < 0 ? 0 : headTurn };
+  // Stamp the owning turn on every unit now that the unit list is final. A
+  // loss ledger keyed by turn needs this, and doing it after the interrupted
+  // replacement keeps the stamped copy of that call the replaced one.
+  const stamped: PlanTurn[] = turns.map((turn) => ({
+    units: turn.units.map((unit) => ({ ...unit, turn: turn.signature })),
+    signature: turn.signature,
+  }));
+  return { turns: stamped, headTurn: headTurn < 0 ? 0 : headTurn };
 }
 
 function kindOf(blockMarkers: number, gapMarkers: number): TruncationKind {
@@ -668,7 +699,7 @@ function renderWithPlan(prompt: LanguageModelV3Prompt, options: RenderOptions): 
     // A starved cap can lose content without room for a marker; the loss is
     // still a loss, so `truncated` is true and `budgetUnachievable` says why it
     // could not be disclosed in-band.
-    truncated: plan.markers > 0 || plan.budgetUnachievable,
+    truncated: plan.omittedBodyChars > 0 || turnsOmitted > 0,
     markers: plan.markers,
     blockMarkers: plan.blockMarkers,
     gapMarkers: plan.gapMarkers,
@@ -687,6 +718,7 @@ function renderWithPlan(prompt: LanguageModelV3Prompt, options: RenderOptions): 
     plan: plan.memory,
     level: plan.level,
     budgetUnachievable: plan.budgetUnachievable,
+    actions: plan.actions,
   };
 }
 

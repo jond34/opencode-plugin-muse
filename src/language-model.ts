@@ -72,6 +72,7 @@ const EMPTY_RENDER: TranscriptRender = {
   blocksDropped: 0,
   headerRewrites: 0,
   truncationKind: "none",
+  actions: [],
 };
 
 /** Mirrors OpenCode's `SessionRequestKind`: only `primary` drives the live turn. */

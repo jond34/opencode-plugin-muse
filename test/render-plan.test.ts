@@ -347,7 +347,7 @@ describe("T1: the render honours the cap and discloses exactly what it omits", (
           maxToolResultChars: 150,
         });
         expect(rendered.text.length).toBeLessThanOrEqual(cap);
-        expect(rendered.truncated).toBe(rendered.markers > 0 || rendered.budgetUnachievable);
+        expect(rendered.truncated).toBe(rendered.omittedBodyChars > 0 || rendered.turnsOmitted > 0);
         expect(markerLines(rendered)).toBe(rendered.markers);
         expect(rendered.blockMarkers + rendered.gapMarkers).toBe(rendered.markers);
       }),
@@ -482,5 +482,107 @@ describe("T4: clip cuts at grapheme boundaries", () => {
       ),
       { numRuns: 200 },
     );
+  });
+});
+
+/**
+ * L4b: `truncated` means bytes or turns were lost, and the ledger names the
+ * turns that lost source bytes.
+ *
+ * The old definition was "a marker was emitted". That made the field a
+ * statement about disclosure, not about loss, so a cap too small to hold a
+ * marker read `truncated: false` while content was gone. A turn dropped whole
+ * is not a ledger entry: `turnsOmitted` and the gap marker already describe it,
+ * and repeating every dropped turn would turn a sparse ledger into an index.
+ */
+describe("L4b: truncated means loss, and the ledger names the turns that lost bytes", () => {
+  test("truncated equals loss under every cap", () => {
+    fc.assert(
+      fc.property(randomPrompt, fc.integer({ min: 0, max: 2_000 }), (prompt, cap) => {
+        const rendered = renderTranscriptDetailed(prompt, {
+          maxTotalChars: cap,
+          maxToolResultChars: 150,
+        });
+        expect(rendered.truncated).toBe(
+          rendered.omittedBodyChars > 0 || rendered.turnsOmitted > 0,
+        );
+      }),
+      { numRuns: 200 },
+    );
+  });
+
+  test("the ledger is sparse, positive and contained in omittedBodyChars", () => {
+    fc.assert(
+      fc.property(randomPrompt, fc.integer({ min: 0, max: 2_000 }), (prompt, cap) => {
+        const rendered = renderTranscriptDetailed(prompt, {
+          maxTotalChars: cap,
+          maxToolResultChars: 150,
+        });
+        const ledger = rendered.actions ?? [];
+        expect(new Set(ledger.map((entry) => entry.turn)).size).toBe(ledger.length);
+        expect(ledger.every((entry) => entry.chars > 0)).toBe(true);
+        const sum = ledger.reduce((count, entry) => count + entry.chars, 0);
+        // A dropped whole turn is carried by `turnsOmitted`, so its bytes are
+        // lost but not in the ledger.
+        expect(sum).toBeLessThanOrEqual(rendered.omittedBodyChars);
+      }),
+      { numRuns: 200 },
+    );
+  });
+
+  test("a kept transcript has no ledger entries", () => {
+    const prompt = conversation([["a", "short body"]], "and a short question");
+    const rendered = renderTranscriptDetailed(prompt, { maxTotalChars: 5_000 });
+    expect(rendered.truncated).toBe(false);
+    expect(rendered.omittedBodyChars).toBe(0);
+    expect(rendered.actions).toEqual([]);
+  });
+
+  test("an interrupted call whose input is kept is not a loss", () => {
+    const prompt = asPrompt([user("go"), call("t0"), assistant("waiting for the tool")]);
+    const rendered = renderTranscriptDetailed(prompt, { maxTotalChars: 5_000 });
+    expect(rendered.text).toContain(MISSING_RESULT_SENTINEL);
+    expect(rendered.omittedBodyChars).toBe(0);
+    expect(rendered.turnsOmitted).toBe(0);
+    expect(rendered.truncated).toBe(false);
+    expect(rendered.actions).toEqual([]);
+  });
+
+  test("a cap too small to hold a marker still reports the loss", () => {
+    const prompt = asPrompt([user("q"), assistant("z".repeat(400))]);
+    const rendered = renderTranscriptDetailed(prompt, { maxTotalChars: 5 });
+    expect(rendered.truncated).toBe(true);
+    expect(rendered.markers).toBe(0);
+    expect(rendered.budgetUnachievable).toBe(true);
+  });
+
+  test("a dropped whole turn is not a ledger entry", () => {
+    const turns: Array<[string, string]> = [];
+    for (let index = 0; index < 6; index += 1) turns.push([`turn-${index}`, "y".repeat(400)]);
+    const rendered = renderTranscriptDetailed(conversation(turns, "the newest question"), {
+      maxTotalChars: 1_800,
+      maxToolResultChars: 400,
+    });
+    expect(rendered.turnsOmitted).toBeGreaterThan(0);
+    expect(rendered.truncated).toBe(true);
+    expect(rendered.actions).toEqual([]);
+  });
+
+  test("clipped units in one turn merge into one entry", () => {
+    // Below level 4 a text unit is indivisible; only level 4 clips it. One
+    // turn with three text units under a tight cap is therefore the case where
+    // a per-unit ledger would emit three entries for the same turn.
+    const prompt = asPrompt([
+      user("q".repeat(200)),
+      assistant("a".repeat(400)),
+      assistant("b".repeat(400)),
+    ]);
+    const rendered = renderTranscriptDetailed(prompt, { maxTotalChars: 700 });
+    expect(rendered.level).toBe(4);
+    const ledger = rendered.actions ?? [];
+    expect(ledger).toHaveLength(1);
+    expect(ledger[0]!.action).toBe("clipped");
+    expect(ledger[0]!.chars).toBe(rendered.omittedBodyChars);
+    expect(rendered.truncated).toBe(true);
   });
 });
