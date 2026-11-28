@@ -76,6 +76,11 @@ export function audit(render: TranscriptRender): AuditResult {
       `budgetUnachievable with markers ${render.markers}: a loss that fit a marker was not starved`,
     );
   }
+  if (render.truncated && render.markers === 0 && render.budgetUnachievable !== true) {
+    failures.push(
+      `budgetUnachievable ${render.budgetUnachievable}: a truncated loss with markers 0 fit no marker`,
+    );
+  }
 
   return { ok: failures.length === 0, failures };
 }

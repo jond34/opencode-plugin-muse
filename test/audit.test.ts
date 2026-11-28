@@ -155,3 +155,50 @@ describe("audit", () => {
     }
   });
 });
+
+/**
+ * E8: the flag is the only in-band evidence that a loss had no room for a
+ * marker, so the audit checks it in both directions. It does not claim the
+ * model saw the loss; it claims the record names an undisclosable one.
+ */
+describe("E8: starved loss and budgetUnachievable", () => {
+  const starved = () =>
+    renderTranscriptDetailed(asPrompt([user("hello there")]), { maxTotalChars: 0 });
+
+  test("a starved real render is ok", () => {
+    const render = starved();
+    expect(render).toMatchObject({
+      truncated: true,
+      markers: 0,
+      budgetUnachievable: true,
+    });
+    expect(audit(render)).toEqual({ ok: true, failures: [] });
+  });
+
+  test("clearing budgetUnachievable on a starved render fails and names the loss", () => {
+    const result = audit({ ...starved(), budgetUnachievable: false });
+    expect(result.ok).toBe(false);
+    expect(result.failures.length).toBe(1);
+    expect(result.failures[0]).toContain("budgetUnachievable");
+    expect(result.failures[0]).toContain("markers 0");
+    expect(result.failures[0]).toContain("fit no marker");
+  });
+
+  test("a lossless render with the flag set is still ok", () => {
+    const lossless = renderTranscriptDetailed(asPrompt([user("hi")]), {
+      maxTotalChars: 1_000,
+    });
+    expect(lossless.truncated).toBe(false);
+    expect(audit({ ...lossless, budgetUnachievable: true })).toEqual({
+      ok: true,
+      failures: [],
+    });
+  });
+
+  test("a render with a marker and the flag set still fails", () => {
+    const result = audit({ ...lossy(), budgetUnachievable: true });
+    expect(result.ok).toBe(false);
+    expect(result.failures.length).toBe(1);
+    expect(result.failures[0]).toContain("budgetUnachievable with markers 1");
+  });
+});

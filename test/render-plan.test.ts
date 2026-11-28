@@ -511,6 +511,23 @@ describe("L4b: truncated means loss, and the ledger names the turns that lost by
     );
   });
 
+  test("a loss that fits no marker sets budgetUnachievable", () => {
+    // E8: when the cap is below the marker floor the renderer loses bytes and
+    // emits no marker; the flag is the only in-band record of that loss.
+    fc.assert(
+      fc.property(randomPrompt, fc.integer({ min: 0, max: 500 }), (prompt, cap) => {
+        const rendered = renderTranscriptDetailed(prompt, {
+          maxTotalChars: cap,
+          maxToolResultChars: 150,
+        });
+        if (rendered.truncated && rendered.markers === 0) {
+          expect(rendered.budgetUnachievable).toBe(true);
+        }
+      }),
+      { numRuns: 200 },
+    );
+  });
+
   test("the ledger is sparse, positive and contained in omittedBodyChars", () => {
     fc.assert(
       fc.property(randomPrompt, fc.integer({ min: 0, max: 2_000 }), (prompt, cap) => {
