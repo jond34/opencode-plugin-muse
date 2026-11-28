@@ -711,8 +711,11 @@ function renderWithPlan(prompt: LanguageModelV3Prompt, options: RenderOptions): 
     toolBlocks: plan.toolBlocks,
     // A starved cap can lose content without room for a marker; the loss is
     // still a loss, so `truncated` is true and `budgetUnachievable` says why it
-    // could not be disclosed in-band.
-    truncated: plan.omittedBodyChars > 0 || turnsOmitted > 0,
+    // could not be disclosed in-band. A dropped text-bearing block counts even
+    // when its source body was empty: an empty tool result's 136-char envelope
+    // is text the model would otherwise have seen, and `charsOmitted` already
+    // counts its wire chars.
+    truncated: plan.omittedBodyChars > 0 || turnsOmitted > 0 || plan.blocksDropped > 0,
     markers: plan.markers,
     blockMarkers: plan.blockMarkers,
     gapMarkers: plan.gapMarkers,

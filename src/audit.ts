@@ -23,9 +23,11 @@ export interface AuditResult {
  * the most structural, so a caller that logs only the first still logs the
  * cause rather than a symptom.
  *
- * `truncated` is checked against loss (`omittedBodyChars`, `turnsOmitted`), not
- * against markers: a loss that fit no room for a marker is still a loss, and a
- * marker emitted for nothing is not. The renderer defines the field the same
+ * `truncated` is checked against loss (`omittedBodyChars`, `turnsOmitted`,
+ * `blocksDropped`), not against markers: a loss that fit no room for a marker
+ * is still a loss, and a marker emitted for nothing is not. A dropped
+ * text-bearing block counts even when its source body was empty; its wire text
+ * is gone and `charsOmitted` already counts it. The renderer defines the field the same
  * way, so this check is an independent recomputation from the other counters
  * rather than a restatement of the renderer's own test.
  */
@@ -76,10 +78,10 @@ export function audit(render: TranscriptRender): AuditResult {
     );
   }
 
-  const lost = render.omittedBodyChars > 0 || render.turnsOmitted > 0;
+  const lost = render.omittedBodyChars > 0 || render.turnsOmitted > 0 || render.blocksDropped > 0;
   if (render.truncated !== lost) {
     failures.push(
-      `truncated ${render.truncated} !== loss (omittedBodyChars ${render.omittedBodyChars}, turnsOmitted ${render.turnsOmitted})`,
+      `truncated ${render.truncated} !== loss (omittedBodyChars ${render.omittedBodyChars}, turnsOmitted ${render.turnsOmitted}, blocksDropped ${render.blocksDropped})`,
     );
   }
 

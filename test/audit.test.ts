@@ -337,6 +337,55 @@ describe("E10: audit(render).ok over generated prompts", () => {
     }),
   );
 
+  test("a dropped text-bearing block is loss even when its source body is empty", () => {
+    // Fast-check counterexample from 2026-11-28: an empty tool result has a
+    // 136-char envelope and sourceChars 0. Dropping it raised charsOmitted and
+    // blocksDropped but left truncated false, so audit failed.
+    const emptyResult = [
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "t0",
+            toolName: "lookup",
+            output: { type: "text", value: "" },
+          },
+        ],
+      },
+    ];
+    const starved = renderTranscriptDetailed(asPrompt(emptyResult), { maxTotalChars: 0 });
+    expect(starved.text).toBe("");
+    expect(starved.blocksDropped).toBe(1);
+    expect(starved.charsOmitted).toBeGreaterThan(0);
+    expect(starved.truncated).toBe(true);
+    expect(starved.markers).toBe(0);
+    expect(starved.budgetUnachievable).toBe(true);
+    expect(audit(starved)).toEqual({ ok: true, failures: [] });
+
+    const threeMessages = renderTranscriptDetailed(
+      asPrompt([
+        {
+          role: "user",
+          content: [
+            {
+              type: "file",
+              mediaType: "application/pdf",
+              data: "JVBERi0xLjQK",
+              filename: "spec.pdf",
+            },
+          ],
+        },
+        ...emptyResult,
+        { role: "user", content: [{ type: "text", text: "a" }] },
+      ]),
+      { maxTotalChars: 177, maxToolResultChars: 0 },
+    );
+    expect(threeMessages.truncated).toBe(true);
+    expect(threeMessages.markers).toBeGreaterThan(0);
+    expect(audit(threeMessages)).toEqual({ ok: true, failures: [] });
+  });
+
   test("the generated render always audits clean", () => {
     fc.assert(
       fc.property(
