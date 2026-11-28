@@ -12,6 +12,7 @@ import { HEADERS, MuseLanguageModel, toToolResult, type TranscriptRenderer } fro
 import { HarnessError } from "../src/contract/index.js";
 import { MuseHarnessSession, type SessionHost } from "../src/session.js";
 import { LiveSession, MuseSessionRegistry, storeKey } from "../src/session-registry.js";
+import type { LanguageSession } from "../src/language.js";
 import { renderTranscriptDetailed, type TranscriptRender } from "../src/transcript.js";
 import type { RenderMemory } from "../src/render-plan.js";
 
@@ -471,7 +472,7 @@ describe("MuseHarnessSession turns", () => {
         message: { content: [{ type: "text", text: "one" }] },
       }).then(
         () => null,
-        (error: { code?: string }) => error,
+        (error: { code?: string; message?: string }) => error,
       );
       expect(refused?.code).toBe("unsupported");
       expect(refused?.message).toMatch(/absorbed this input into turn native-1/);
@@ -2553,7 +2554,11 @@ describe("ledger rows", () => {
         expect(row.level).toBe(4);
         expect(row.auditOk).toBe(true);
         expect(row.budgetUnachievable).toBe(false);
-        const actions = row.actions as Array<{ turn: string; action: string; chars: number }>;
+        const actions = row.actions as Array<{
+          turn: string;
+          action: "clipped" | "dropped";
+          chars: number;
+        }>;
         expect(actions).toHaveLength(1);
         expect(actions[0]!.action).toBe("clipped");
         expect(actions[0]!.chars).toBeGreaterThan(0);
@@ -2598,14 +2603,17 @@ describe("ledger rows", () => {
     }
 
     /** One assistant reply on the native session, so the step writes a row. */
-    function complete(native: MuseHarnessSession | undefined, itemId: string): void {
+    function complete(native: LanguageSession | undefined, itemId: string): void {
       if (native === undefined) throw new Error("the step opened no native session");
-      native.handleNotification({
+      // The opening adapter installs the harness subclass; the registry only
+      // knows the base language-session type.
+      const session = native as MuseHarnessSession;
+      session.handleNotification({
         method: "turn/started",
-        params: { turnId: "native-turn", sessionId: native.nativeSessionId },
+        params: { turnId: "native-turn", sessionId: session.nativeSessionId },
       } as never);
-      say(native, itemId, "ok", "ok");
-      finishTurn(native, { inputTokens: 10, outputTokens: 5 });
+      say(session, itemId, "ok", "ok");
+      finishTurn(session, { inputTokens: 10, outputTokens: 5 });
     }
 
     /** A fresh native session per open, so a rebuild does not reuse a closed one. */
@@ -2663,20 +2671,23 @@ describe("ledger rows", () => {
       throw new Error(`no matching ledger row for ${session} in ${directory}`);
     }
 
-    const toolPrompt = (body: string): LanguageModelV3Prompt => [
-      { role: "user", content: "run it" },
-      {
-        role: "assistant",
-        content: [{ type: "tool-call", toolCallId: "t1", toolName: "lookup", input: { q: 1 } }],
-      },
-      {
-        role: "tool",
-        content: [
-          { type: "tool-result", toolCallId: "t1", toolName: "lookup", output: { type: "text", value: body } },
-        ],
-      },
-      { role: "user", content: "continue" },
-    ];
+    // Prompts on the wire may carry a string body (see `fingerprint.ts`); the
+    // SDK's message type only models the parts array, so the fixture asserts.
+    const toolPrompt = (body: string): LanguageModelV3Prompt =>
+      [
+        { role: "user", content: "run it" },
+        {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId: "t1", toolName: "lookup", input: { q: 1 } }],
+        },
+        {
+          role: "tool",
+          content: [
+            { type: "tool-result", toolCallId: "t1", toolName: "lookup", output: { type: "text", value: body } },
+          ],
+        },
+        { role: "user", content: "continue" },
+      ] as unknown as LanguageModelV3Prompt;
 
     test("an unchanged seed body is not reported as churn, even across a rebuild", async () => {
       await withLedgerDirectory(async (directory) => {
@@ -2754,11 +2765,12 @@ describe("ledger rows", () => {
         const session = "oc-seed-ws";
         const registry = new MuseSessionRegistry(openingAdapter());
         const model = new MuseLanguageModel("muse-spark-1.3", {}, registry, "muse");
-        const prompt = (last: string): LanguageModelV3Prompt => [
-          { role: "user", content: "hello" },
-          { role: "assistant", content: "ok" },
-          { role: "user", content: last },
-        ];
+        const prompt = (last: string): LanguageModelV3Prompt =>
+          [
+            { role: "user", content: "hello" },
+            { role: "assistant", content: "ok" },
+            { role: "user", content: last },
+          ] as unknown as LanguageModelV3Prompt;
         const first = await model.doStream(request(prompt("continue"), session));
         let second: Awaited<ReturnType<typeof model.doStream>> | undefined;
         try {
@@ -2792,11 +2804,12 @@ describe("ledger rows", () => {
         const registry = new MuseSessionRegistry(openingAdapter());
         const model = new MuseLanguageModel("muse-spark-1.3", {}, registry, "muse", new Map(), spy);
         const session = "oc-seed-rebuild";
-        const prompt = (last: string): LanguageModelV3Prompt => [
-          { role: "user", content: "hello" },
-          { role: "assistant", content: "ok" },
-          { role: "user", content: last },
-        ];
+        const prompt = (last: string): LanguageModelV3Prompt =>
+          [
+            { role: "user", content: "hello" },
+            { role: "assistant", content: "ok" },
+            { role: "user", content: last },
+          ] as unknown as LanguageModelV3Prompt;
         const first = await model.doStream(request(prompt("continue"), session));
         let second: Awaited<ReturnType<typeof model.doStream>> | undefined;
         try {
@@ -2838,11 +2851,11 @@ describe("ledger rows", () => {
       } as unknown as MuseHarnessAdapter;
       const registry = new MuseSessionRegistry(adapter);
       const model = new MuseLanguageModel("muse-spark-1.3", {}, registry, "muse", new Map(), spy);
-      const prompt: LanguageModelV3Prompt = [
+      const prompt = [
         { role: "user", content: "look it up" },
         { role: "assistant", content: "checking" },
         { role: "user", content: "what did it say?" },
-      ];
+      ] as unknown as LanguageModelV3Prompt;
       const stream = await model.doStream(request(prompt, "oc-fork"));
       try {
         const start = hostCommands.find((entry) => entry.method === "turn/start");

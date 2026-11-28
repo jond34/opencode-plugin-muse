@@ -56,7 +56,7 @@ interface Waiter {
 /** Collects a broadcast event stream and lets tests wait for conditions. */
 export class EventCollector {
   readonly events: HarnessEvent[] = [];
-  private readonly waiters: Waiter[] = [];
+  private waiters: Waiter[] = [];
   private done = false;
 
   async start(iterable: AsyncIterable<HarnessEvent>): Promise<void> {

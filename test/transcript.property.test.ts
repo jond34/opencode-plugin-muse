@@ -64,7 +64,7 @@ describe("renderTranscript invariants", () => {
           maxTotalChars: cap,
           maxToolResultChars: 200,
         });
-        expect(rendered.truncated).toBe(rendered.markers > 0 || rendered.budgetUnachievable);
+        expect(rendered.truncated).toBe(rendered.markers > 0 || rendered.budgetUnachievable === true);
       }),
       { numRuns: 200 },
     );

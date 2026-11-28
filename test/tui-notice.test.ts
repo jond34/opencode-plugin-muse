@@ -116,7 +116,7 @@ describe("the allowance notice", () => {
     process.env.XDG_STATE_HOME = env.XDG_STATE_HOME;
     try {
       expect(plugin.id).toBe(TUI_PLUGIN_ID);
-      const cleanup = await plugin.setup(context);
+      const cleanup = await plugin.setup(context as Parameters<typeof plugin.setup>[0]);
       expect(shown).toHaveLength(1);
       expect(typeof cleanup).toBe("function");
       cleanup?.();

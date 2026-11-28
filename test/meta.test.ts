@@ -158,7 +158,7 @@ describe("nativeCompactionResult", () => {
     expect(result.metadata).toMatchObject({ muse: "native" });
     // A model switch or a dropped window falls back to the summary. It must
     // carry the same facts as the native window.
-    expect(result.summary).toBe(result.native?.messages[0]?.content[0]?.text);
+    expect(result.native?.messages[0]?.content[0]?.text).toBe(result.summary);
   });
 
   test("rejects a window opencode could not replay", () => {
@@ -199,7 +199,7 @@ describe("nativeCompactionResult", () => {
     expect(isNativeCompactionWindow(messages)).toBe(true);
     // The summary is still the digest alone: a dropped window loses only the
     // exchange the model had already been shown, never the digested facts.
-    expect(result.summary).toBe(messages[0]?.content[0]?.text);
+    expect(messages[0]?.content[0]?.text).toBe(result.summary);
     expect(result.summary).toContain("record 42");
   });
 
@@ -374,7 +374,7 @@ describe("nativeCompactionResult", () => {
       Array.from({ length: 40 }, (_, index) => user(`message ${index} ${"x".repeat(200)}`)),
     );
     const result = nativeCompactionResult(prompt, 100_000);
-    expect(Array.from(result.native?.messages[0]?.content[0]?.text ?? "").length).toBeLessThanOrEqual(2048);
+    expect(Array.from(String(result.native?.messages[0]?.content[0]?.text ?? "")).length).toBeLessThanOrEqual(2048);
   });
 
   // opencode can hand the compaction hook a tool-result part whose output was

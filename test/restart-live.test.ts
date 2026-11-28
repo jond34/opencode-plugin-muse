@@ -16,7 +16,7 @@ const tools = [
   },
 ];
 
-const hostOptions = { preset: "empty", contributorMode: "off", trustWorkspace: true };
+const hostOptions = { preset: "empty", contributorMode: "off" as const, trustWorkspace: true };
 
 function toolBridge() {
   return {

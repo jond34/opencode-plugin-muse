@@ -215,6 +215,7 @@ export class FakeSession implements LanguageSession {
       while (this.calls < wanted && this.bridge !== undefined) {
         this.calls += 1;
         const parked = this.bridge.callTool({
+          id: `call-${this.calls}`,
           name: this.script.toolName ?? "lookup",
           input: { query: text.slice(-48) },
         });
@@ -241,19 +242,24 @@ export class FakeSession implements LanguageSession {
           ? `The lookup returned: ${parts.join(" | ")}`
           : `acknowledged (${this.turnCount})`);
       this.emitMessage(turnId, answer);
+      // The contract's `HarnessTokenUsage` omits the split cache-write count,
+      // but this fake mirrors the raw host shape the adapter reads
+      // (`events.ts` normalizes `cacheWriteTokens`). Assert to the declared
+      // shape rather than dropping a field the runtime path consumes.
+      const tokenUsage = {
+        inputTokens: Math.max(1, Math.ceil(text.length / 4)),
+        outputTokens: Math.max(1, Math.ceil(answer.length / 4)),
+        totalTokens: Math.max(2, Math.ceil((text.length + answer.length) / 4)),
+        cachedInputTokens: 0,
+        cacheWriteTokens: 0,
+      } as HarnessTurn["tokenUsage"];
       this.bus.publish({
         type: "turn.terminal",
         turn: {
           ...turn,
           status: "completed",
           completedAt: now(),
-          tokenUsage: {
-            inputTokens: Math.max(1, Math.ceil(text.length / 4)),
-            outputTokens: Math.max(1, Math.ceil(answer.length / 4)),
-            totalTokens: Math.max(2, Math.ceil((text.length + answer.length) / 4)),
-            cachedInputTokens: 0,
-            cacheWriteTokens: 0,
-          },
+          tokenUsage,
         },
         failure: null,
       });
