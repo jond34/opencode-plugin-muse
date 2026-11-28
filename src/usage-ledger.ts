@@ -1,7 +1,13 @@
 import { statSync } from "node:fs";
-import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import {
+  cacheEpochOf,
+  calibrateCacheShare,
+  type CacheShareSource,
+  type CacheShareStep,
+} from "./context-budget.js";
 
 /**
  * A local token ledger.
@@ -89,6 +95,15 @@ export interface UsageEntry {
   readonly usedTokens?: number;
   /** Eviction level of the full-seed render; absent on delta steps (L4c). */
   readonly level?: number;
+  /**
+   * Calibrated cache-read share carried by this row: `cached / input` folded by
+   * the token-weighted EWMA in `context-budget.ts`. Not a chars/token slope and
+   * not window occupancy; `input` is the counted-once prompt total for the
+   * step. Absent on rows written before T8.
+   */
+  readonly ratio?: number;
+  /** Where `ratio` came from: a seed sample, an EWMA update, or the prior. */
+  readonly ratioSource?: CacheShareSource;
   /** Sparse loss ledger: one entry per turn that lost source bytes (P-25). */
   readonly actions?: readonly {
     readonly turn: string;
@@ -142,8 +157,10 @@ export interface UsageEntry {
   /**
    * The layers that form the request prefix, so a cache bust can be attributed
    * without a Merkle chain. `seedHash` says "same bytes"; this says *which
-   * layer* moved. `modelServed` is null until T8 pipes
-   * `session/tokenUsage.modelId`; it is never the requested id in disguise.
+   * layer* moved. `modelServed` is nullable because the host's served-model
+   * field is optional: it is never the requested id in disguise. T8 uses this
+   * block for the cache epoch; a null served model means the row cannot be
+   * calibrated and falls back to the labelled prior.
    */
   readonly prefixKey?: {
     readonly modelRequested: string;
@@ -304,12 +321,117 @@ export async function appendLedgerRow(
   }
 }
 
-/** Append one turn's usage. */
+/**
+ * Append one turn's usage. Before writing, enrich the row with the calibrated
+ * cache-read share and its provenance. The estimate is folded from the ledger's
+ * own prior rows, so it survives a process restart with no in-memory state.
+ *
+ * Rows written before T8 have no `ratio`; a caller that already computed one
+ * keeps it. The enrichment is additive: the turn's billed counters are never
+ * rewritten.
+ */
 export async function appendUsage(
   entry: UsageEntry,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
-  await appendLedgerRow(entry, env);
+  if (entry.ratio !== undefined) {
+    await appendLedgerRow(entry, env);
+    return;
+  }
+  const enriched = env.NODE_ENV === "test" ? entry : await withCacheShareRatio(entry, env);
+  await appendLedgerRow(enriched, env);
+}
+
+const LEDGER_FILE = /^usage-\d{4}-\d{2}-\d{2}\.jsonl$/;
+
+/**
+ * Read prior turn rows in append order. Files are sorted by their UTC date
+ * name, then lines kept as written. A torn tail is skipped, never treated as a
+ * reset of the other rows.
+ */
+async function readUsageHistory(env: NodeJS.ProcessEnv): Promise<Record<string, unknown>[]> {
+  let names: string[];
+  try {
+    names = await readdir(stateDirectory(env));
+  } catch {
+    return [];
+  }
+  const rows: Record<string, unknown>[] = [];
+  for (const name of names.filter((candidate) => LEDGER_FILE.test(candidate)).sort()) {
+    let raw: string;
+    try {
+      raw = await readFile(join(stateDirectory(env), name), "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of raw.split("\n")) {
+      if (line.trim().length === 0) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) continue;
+      const row = parsed as Record<string, unknown>;
+      if (typeof row.type === "string") continue;
+      if (typeof row.ts !== "string" || typeof row.kind !== "string") continue;
+      rows.push(row);
+    }
+  }
+  return rows;
+}
+
+function finiteOrNaN(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : Number.NaN;
+}
+
+function cacheShareStepOf(source: object): CacheShareStep {
+  const row = source as Record<string, unknown>;
+  const prefix = row.prefixKey as
+    | {
+        modelServed?: unknown;
+        toolsHash?: unknown;
+        systemHash?: unknown;
+        preambleHash?: unknown;
+      }
+    | null
+    | undefined;
+  const epochPrefix =
+    prefix !== null && prefix !== undefined && typeof prefix.toolsHash === "string"
+      ? {
+          modelServed: typeof prefix.modelServed === "string" ? prefix.modelServed : null,
+          toolsHash: prefix.toolsHash,
+          systemHash: typeof prefix.systemHash === "string" ? prefix.systemHash : null,
+          preambleHash: typeof prefix.preambleHash === "string" ? prefix.preambleHash : null,
+          ...(typeof row.endpointShape === "string" ? { endpointShape: row.endpointShape } : {}),
+          ...(typeof row.hostedTool === "boolean" ? { hostedTool: row.hostedTool } : {}),
+        }
+      : undefined;
+  return {
+    sessionID: typeof row.sessionID === "string" ? row.sessionID : "",
+    step: typeof row.step === "number" ? row.step : Number.NaN,
+    input: finiteOrNaN(row.input),
+    cached: finiteOrNaN(row.cached),
+    seed: typeof row.seed === "string" ? row.seed : undefined,
+    kind: typeof row.kind === "string" ? row.kind : undefined,
+    ...(typeof row.imageCount === "number" ? { imageCount: row.imageCount } : {}),
+    modelServed: epochPrefix?.modelServed ?? null,
+    epoch: cacheEpochOf(epochPrefix),
+  };
+}
+
+async function withCacheShareRatio(
+  entry: UsageEntry,
+  env: NodeJS.ProcessEnv,
+): Promise<UsageEntry> {
+  const history = await readUsageHistory(env);
+  const estimate = calibrateCacheShare(history.map(cacheShareStepOf), cacheShareStepOf(entry));
+  return {
+    ...entry,
+    ratio: estimate.ratio,
+    ratioSource: estimate.ratioSource,
+  };
 }
 
 function percentile(sorted: readonly number[], fraction: number): number {

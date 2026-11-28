@@ -1,11 +1,18 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider";
 import { MuseHarnessAdapter } from "../src/adapter.js";
 import {
+  CACHE_SHARE_PRIOR,
+  calibrateCacheShare,
+  cacheEpochOf,
   legacyBudgetPlan,
   planBudget,
   PRIOR_CHARS_PER_TOKEN,
   priorTokens,
+  type CacheShareStep,
 } from "../src/context-budget.js";
 import type { MuseNotification } from "../src/host.js";
 import { HEADERS, MuseLanguageModel } from "../src/language-model.js";
@@ -17,6 +24,7 @@ import {
 import { MuseHarnessSession, type SessionHost } from "../src/session.js";
 import { MuseSessionRegistry } from "../src/session-registry.js";
 import { renderTranscriptDetailed } from "../src/transcript.js";
+import { appendUsage, ledgerPath, summarizeUsage, type UsageEntry } from "../src/usage-ledger.js";
 
 function limits(
   context: number,
@@ -163,6 +171,274 @@ describe("budget plan", () => {
     expect(plan.imageTokens).toBe(1_000);
     // Input, schemas, and images must all fit beside the full output reserve.
     expect(plan.admitted).toBe(false);
+  });
+});
+
+// ------------------------------------------------- cache-share calibration (T8)
+
+const EPOCH_A = "epoch-a";
+const EPOCH_B = "epoch-b";
+
+function shareStep(overrides: Partial<CacheShareStep> = {}): CacheShareStep {
+  return {
+    sessionID: "s",
+    step: 1,
+    input: 1_000,
+    cached: 900,
+    seed: "full",
+    kind: "primary",
+    modelServed: "muse-spark-1.3",
+    epoch: EPOCH_A,
+    ...overrides,
+  };
+}
+
+describe("cache-share EWMA", () => {
+  test("hand-computed unequal-weight fixture", () => {
+    // A seeds at 0.9 over 1,000 tokens; B brings 9,000 tokens at 0.6. The
+    // sample mean is 0.75, but the token-weighted EWMA is (675 + 5,400) /
+    // (750 + 9,000) = 0.623076923…: B's ninefold evidence dominates.
+    const a = shareStep({ step: 1, input: 1_000, cached: 900 });
+    const b = shareStep({ step: 2, input: 9_000, cached: 5_400 });
+    const target = shareStep({ step: 3, input: 1_000, cached: 100 });
+    const estimate = calibrateCacheShare([a, b], target);
+    // retained = 0.75 * 9,750 = 7,312.5 at 0.623076923…, plus 100 tokens at 0.1.
+    expect(estimate.ratio).toBeCloseTo(0.5601503759398496, 12);
+    expect(estimate.ratioSource).toBe("ewma");
+    expect(estimate.samples).toBe(3);
+    // The plain mean of the three shares (0.9, 0.6, 0.1) is 0.5333…, which is
+    // not what the estimate reports.
+    expect(estimate.ratio).not.toBeCloseTo((0.9 + 0.6 + 0.1) / 3, 3);
+  });
+
+  test("the relative clamp bounds one step's move from the prior ratio", () => {
+    const history = [shareStep({ input: 1_000, cached: 900 })];
+    // A huge low-share sample would move the raw update to ~0.1006. The
+    // relative floor is 0.9 * 0.6 = 0.54, so the row stops there.
+    const target = shareStep({ step: 2, input: 1_000_000, cached: 100_000 });
+    const estimate = calibrateCacheShare(history, target);
+    expect(estimate.ratio).toBeCloseTo(0.54, 12);
+  });
+
+  test("the resulting share is clamped to [0.05, 0.95]", () => {
+    expect(
+      calibrateCacheShare([], shareStep({ input: 1_000, cached: 990 })).ratio,
+    ).toBeCloseTo(0.95, 12);
+    expect(
+      calibrateCacheShare([], shareStep({ input: 1_000, cached: 10 })).ratio,
+    ).toBeCloseTo(0.05, 12);
+  });
+
+  test("a model change resets rather than blending the old model", () => {
+    const history = [shareStep({ input: 1_000, cached: 900 })];
+    const target = shareStep({ step: 2, modelServed: "muse-ember-1.0", input: 1_000, cached: 700 });
+    const estimate = calibrateCacheShare(history, target);
+    expect(estimate.ratioSource).toBe("seed");
+    expect(estimate.ratio).toBeCloseTo(0.7, 12);
+    expect(estimate.samples).toBe(1);
+  });
+
+  test("an epoch change resets even on the same served model", () => {
+    const history = [shareStep({ input: 1_000, cached: 900 })];
+    const target = shareStep({ step: 2, epoch: EPOCH_B, input: 1_000, cached: 700 });
+    const estimate = calibrateCacheShare(history, target);
+    expect(estimate.ratioSource).toBe("seed");
+    expect(estimate.ratio).toBeCloseTo(0.7, 12);
+  });
+
+  test("ineligible rows report the labelled prior, not another step's estimate", () => {
+    const history = [shareStep({ input: 1_000, cached: 900 })];
+    const cases: CacheShareStep[] = [
+      shareStep({ step: 2, seed: "delta" }),
+      shareStep({ step: 2, imageCount: 1 }),
+      shareStep({ step: 2, cached: 0 }),
+      shareStep({ step: 2, input: 0 }),
+      shareStep({ step: 2, input: Number.NaN }),
+      shareStep({ step: 2, cached: Number.POSITIVE_INFINITY }),
+      shareStep({ step: 2, cached: 1_500 }),
+      shareStep({ step: 2, kind: "title" }),
+    ];
+    for (const target of cases) {
+      expect(calibrateCacheShare(history, target)).toMatchObject({
+        ratio: CACHE_SHARE_PRIOR,
+        ratioSource: "prior",
+        samples: 0,
+        mass: 0,
+      });
+    }
+  });
+
+  test("a zero or non-finite full-seed counter resets the fold", () => {
+    const history = [
+      shareStep({ step: 1, input: 1_000, cached: 900 }),
+      shareStep({ step: 2, input: 1_000, cached: 0 }),
+    ];
+    const target = shareStep({ step: 3, input: 1_000, cached: 600 });
+    const estimate = calibrateCacheShare(history, target);
+    expect(estimate.ratioSource).toBe("seed");
+    expect(estimate.ratio).toBeCloseTo(0.6, 12);
+  });
+
+  test("no prior evidence seeds from the first eligible sample", () => {
+    const estimate = calibrateCacheShare([], shareStep({ input: 1_000, cached: 700 }));
+    expect(estimate).toMatchObject({ ratioSource: "seed", samples: 1, mass: 1_000 });
+    expect(estimate.ratio).toBeCloseTo(0.7, 12);
+  });
+
+  test("an old ledger shape resets the fold instead of supplying evidence", () => {
+    const history = [
+      shareStep({ input: 1_000, cached: 900 }),
+      shareStep({ step: 2, modelServed: null, epoch: null }),
+    ];
+    const target = shareStep({ step: 3, input: 1_000, cached: 200 });
+    const estimate = calibrateCacheShare(history, target);
+    expect(estimate.ratioSource).toBe("seed");
+    expect(estimate.ratio).toBeCloseTo(0.2, 12);
+  });
+
+  test("a late duplicate of one step never weights twice", () => {
+    const history = [
+      shareStep({ step: 1, input: 1_000, cached: 900 }),
+      // A late finish carrying the same step identity must not add a sample.
+      shareStep({ step: 1, input: 1_000, cached: 100 }),
+    ];
+    const target = shareStep({ step: 2, input: 9_000, cached: 5_400 });
+    const estimate = calibrateCacheShare(history, target);
+    expect(estimate.samples).toBe(2);
+    expect(estimate.ratio).toBeCloseTo(0.6230769230769231, 12);
+  });
+
+  test("the epoch key is null without a served model", () => {
+    expect(cacheEpochOf(undefined)).toBeNull();
+    expect(
+      cacheEpochOf({
+        modelServed: null,
+        toolsHash: "t",
+        systemHash: "s",
+        preambleHash: "p",
+      }),
+    ).toBeNull();
+    expect(
+      cacheEpochOf({
+        modelServed: "muse-spark-1.3",
+        toolsHash: "t",
+        systemHash: "s",
+        preambleHash: "p",
+      }),
+    ).not.toBeNull();
+  });
+});
+
+// ------------------------------------------------- ledger entry point (T8)
+
+const dirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function tempEnv(): NodeJS.ProcessEnv {
+  const dir = mkdtempSync(join(tmpdir(), "muse-t8-"));
+  dirs.push(dir);
+  return { XDG_STATE_HOME: dir };
+}
+
+const traceTs = "2026-11-28T12:00:00.000Z";
+
+function traceEntry(overrides: Partial<UsageEntry> = {}): UsageEntry {
+  return {
+    ts: traceTs,
+    sessionID: "trace",
+    step: 1,
+    kind: "primary",
+    model: "muse-spark-1.3",
+    input: 1_000,
+    cached: 900,
+    cacheWrite: 0,
+    output: 10,
+    toolCalls: 0,
+    wallMs: 1,
+    seed: "full",
+    imageCount: 0,
+    endpointShape: "msp",
+    hostedTool: false,
+    prefixKey: {
+      modelRequested: "muse-spark-1.3",
+      modelServed: "muse-spark-1.3",
+      toolsHash: "tools-1",
+      systemHash: "sys-1",
+      preambleHash: "pre-1",
+    },
+    ...overrides,
+  };
+}
+
+function traceRows(env: NodeJS.ProcessEnv): Array<Record<string, unknown>> {
+  return readFileSync(ledgerPath(new Date(traceTs), env), "utf8")
+    .split("\n")
+    .filter((line) => line.trim().length > 0)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+describe("cache-share calibration on the append path", () => {
+  test("appendUsage folds persisted rows, labels ineligible rows prior, and resumes", async () => {
+    const env = tempEnv();
+    await appendUsage(traceEntry({ step: 1, input: 1_000, cached: 900 }), env);
+    await appendUsage(traceEntry({ step: 2, input: 9_000, cached: 5_400 }), env);
+    await appendUsage(
+      traceEntry({ step: 3, input: 8_000, cached: 7_000, seed: "delta" }),
+      env,
+    );
+    // No in-memory state: this call is a restart. It must rebuild from the
+    // persisted full-seed rows and ignore the delta row in between.
+    await appendUsage(traceEntry({ step: 4, input: 1_000, cached: 100 }), env);
+
+    const rows = traceRows(env);
+    expect(rows.map((row) => [row.ratioSource, row.ratio])).toEqual([
+      ["seed", 0.9],
+      ["ewma", 0.6230769230769231],
+      ["prior", 0.05],
+      ["ewma", 0.5601503759398496],
+    ]);
+    // Additive: the billed counters and turn identity are untouched.
+    expect(rows.map((row) => row.input)).toEqual([1_000, 9_000, 8_000, 1_000]);
+    expect((await summarizeUsage(ledgerPath(new Date(traceTs), env))).turns).toBe(4);
+  });
+
+  test("restart with no usable evidence keeps the labelled prior", async () => {
+    const env = tempEnv();
+    await appendUsage(
+      traceEntry({ step: 1, input: 0, cached: 0, seed: "delta" }),
+      env,
+    );
+    expect(traceRows(env)[0]).toMatchObject({ ratio: 0.05, ratioSource: "prior" });
+  });
+
+  test("a pre-T8 row has no served model, so the next row seeds rather than blends", async () => {
+    const env = tempEnv();
+    // An old row: valid counters, no prefixKey. Written by hand because the
+    // current type would reject it.
+    const old = {
+      ts: traceTs,
+      sessionID: "trace",
+      step: 1,
+      kind: "primary",
+      model: "muse-spark-1.3",
+      input: 1_000,
+      cached: 900,
+      cacheWrite: 0,
+      output: 10,
+      toolCalls: 0,
+      wallMs: 1,
+      seed: "full",
+    };
+    mkdirSync(join(env.XDG_STATE_HOME as string, "opencode-muse"), { recursive: true });
+    appendFileSync(ledgerPath(new Date(traceTs), env), `${JSON.stringify(old)}\n`, { mode: 0o600 });
+
+    await appendUsage(traceEntry({ step: 2, input: 1_000, cached: 700 }), env);
+    const rows = traceRows(env);
+    expect(rows[0]?.ratio).toBeUndefined();
+    expect(rows[1]).toMatchObject({ ratio: 0.7, ratioSource: "seed" });
   });
 });
 
