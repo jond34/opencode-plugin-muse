@@ -1,7 +1,7 @@
 import type { LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/provider";
 import type { HarnessEvent, HarnessFailure, HarnessToolBridge, HarnessToolResult } from "./contract/index.js";
 import type { LanguageAdapter, LanguageSession } from "./language.js";
-import type { RenderMemory } from "./render-plan.js";
+import type { Action, Level, RenderMemory } from "./render-plan.js";
 import type { HistoryCompactedEvent } from "./session.js";
 import type { TruncationKind } from "./transcript.js";
 import { StreamConverter } from "./convert.js";
@@ -96,12 +96,33 @@ export interface StepStats {
   readonly truncationKind?: TruncationKind;
   readonly markers?: number;
   readonly charsOmitted?: number;
+  /** Source-body characters lost. `charsOmitted` is the wire length; this is the input. */
+  readonly omittedBodyChars?: number;
   readonly blocksDropped?: number;
   /** Role headers rewritten inside tool bodies (T6b). */
   readonly headerRewrites?: number;
   readonly imageCount?: number;
   readonly imageBytes?: number;
   readonly budgetBasis?: "legacy" | "plan";
+  /**
+   * L4c: the eviction level of the full-seed render this step delivered, and
+   * the sparse loss ledger beside it. Present only on a full seed: a delta
+   * sends one turn, not a render, so its zeros would read as "nothing lost".
+   */
+  readonly level?: Level;
+  readonly actions?: readonly Action[];
+  /**
+   * The renderer's own accounting verdict (L4a) for the body it just built.
+   * It proves the counters add up; it says nothing about whether the text is
+   * accurate or whether the model read it.
+   */
+  readonly auditOk?: boolean;
+  /** Whole turns the cap dropped. Carried by the gap marker, not by `actions`. */
+  readonly turnsOmitted?: number;
+  /** Whether the eviction seam moved relative to the previous render. */
+  readonly seamMoved?: boolean;
+  /** True when a loss was disclosed into a budget too small to hold it. */
+  readonly budgetUnachievable?: boolean;
   /** sha256 of the system text; never the text itself. Starts E2. */
   readonly systemHash?: string | null;
   /** sha256 of the agent/instruction preamble; never the text itself. */
@@ -797,6 +818,9 @@ export class LiveSession {
         : { truncationKind: this.stepStats.truncationKind }),
       ...(this.stepStats.markers === undefined ? {} : { markers: this.stepStats.markers }),
       ...(this.stepStats.charsOmitted === undefined ? {} : { charsOmitted: this.stepStats.charsOmitted }),
+      ...(this.stepStats.omittedBodyChars === undefined
+        ? {}
+        : { omittedBodyChars: this.stepStats.omittedBodyChars }),
       ...(this.stepStats.blocksDropped === undefined ? {} : { blocksDropped: this.stepStats.blocksDropped }),
       ...(this.stepStats.headerRewrites === undefined
         ? {}
@@ -804,6 +828,16 @@ export class LiveSession {
       ...(this.stepStats.imageCount === undefined ? {} : { imageCount: this.stepStats.imageCount }),
       ...(this.stepStats.imageBytes === undefined ? {} : { imageBytes: this.stepStats.imageBytes }),
       ...(this.stepStats.budgetBasis === undefined ? {} : { budgetBasis: this.stepStats.budgetBasis }),
+      ...(this.stepStats.level === undefined ? {} : { level: this.stepStats.level }),
+      ...(this.stepStats.actions === undefined ? {} : { actions: this.stepStats.actions }),
+      ...(this.stepStats.auditOk === undefined ? {} : { auditOk: this.stepStats.auditOk }),
+      ...(this.stepStats.turnsOmitted === undefined
+        ? {}
+        : { turnsOmitted: this.stepStats.turnsOmitted }),
+      ...(this.stepStats.seamMoved === undefined ? {} : { seamMoved: this.stepStats.seamMoved }),
+      ...(this.stepStats.budgetUnachievable === undefined
+        ? {}
+        : { budgetUnachievable: this.stepStats.budgetUnachievable }),
       ...(this.stepStats.systemHash === undefined ? {} : { systemHash: this.stepStats.systemHash }),
       ...(this.stepStats.preambleHash === undefined ? {} : { preambleHash: this.stepStats.preambleHash }),
       ...(this.stepStats.seedHash === undefined ? {} : { seedHash: this.stepStats.seedHash }),

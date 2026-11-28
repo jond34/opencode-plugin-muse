@@ -8,6 +8,8 @@ import type {
 } from "@ai-sdk/provider";
 import type { HarnessToolResult } from "./contract/index.js";
 import { base64ByteLength, toolResultContentParts } from "./attachments.js";
+import { audit } from "./audit.js";
+import { writeContextNotice } from "./context-notice.js";
 import { legacyBudgetPlan } from "./context-budget.js";
 import { resolveEffort, type ModelEffort } from "./effort.js";
 import {
@@ -550,6 +552,29 @@ export class MuseLanguageModel implements LanguageModelV3 {
       }
     }
 
+    // What the delivered body cost, or `undefined` on a delta: a delta sends
+    // one turn, not a render, so its zeros must not read as "rendered, lost
+    // nothing".
+    const auditOk = seedFull ? audit(rendered).ok : undefined;
+    // Disclose out of band as well as in band. A starved cap can lose content
+    // with no room for a marker; the row and the notice carry the same counts
+    // so neither channel is the only evidence. The notice is never read back
+    // into a prompt (P-22).
+    if (seedFull && rendered.truncated) {
+      writeContextNotice({
+        atMs: Date.now(),
+        sessionID,
+        level: rendered.level ?? 0,
+        markers: rendered.markers,
+        turnsOmitted: rendered.turnsOmitted,
+        omittedBodyChars: rendered.omittedBodyChars,
+        charsOmitted: rendered.charsOmitted,
+        blocksDropped: rendered.blocksDropped,
+        budgetUnachievable: rendered.budgetUnachievable === true,
+        auditOk: auditOk === true,
+        actions: rendered.actions ?? [],
+      });
+    }
     live.promptLength = options.prompt.length;
     await this.registry.rememberTranscript(sessionID, fingerprints);
     const budget = legacyBudgetPlan();
@@ -588,6 +613,7 @@ export class MuseLanguageModel implements LanguageModelV3 {
       truncationKind: rendered.truncationKind,
       markers: rendered.markers,
       charsOmitted: rendered.charsOmitted,
+      omittedBodyChars: rendered.omittedBodyChars,
       blocksDropped: rendered.blocksDropped,
       // A delta sends one turn, not a transcript, so no tool body was rewritten.
       // `rendered` is already the empty render on that path; state it anyway so
@@ -600,6 +626,16 @@ export class MuseLanguageModel implements LanguageModelV3 {
       preambleHash,
       seedHash: seedIdentityHash,
       ...(seedBodyChars === undefined ? {} : { seedBodyChars }),
+      ...(seedFull
+        ? {
+            level: rendered.level,
+            actions: rendered.actions,
+            auditOk,
+            turnsOmitted: rendered.turnsOmitted,
+            seamMoved: rendered.seamMoved,
+            budgetUnachievable: rendered.budgetUnachievable,
+          }
+        : {}),
       renderedCharsIncludesSchemas: false,
       endpointShape: "msp" as const,
       hostedTool: (options.tools ?? []).some((tool) => tool.type !== "function"),

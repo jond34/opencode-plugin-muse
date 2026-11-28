@@ -40,14 +40,23 @@ export interface UsageEntry {
   readonly promptMessages?: number;
   /** Tool call/result blocks in the rendered body. */
   readonly toolBlocks?: number;
-  /** True when any omission marker was emitted, at any granularity (P5b). */
+  /**
+   * True when bytes or turns were lost, whether or not a marker fit (L4b).
+   * A starved cap reads `truncated: true, markers: 0`.
+   */
   readonly truncated?: boolean;
   /** What kind of loss the markers describe. */
   readonly truncationKind?: "none" | "block" | "transcript" | "images" | "mixed";
   /** Omission markers emitted, one per loss. */
   readonly markers?: number;
-  /** Characters omitted, summed across every marker. */
+  /** Characters omitted, summed across every marker: the wire length. */
   readonly charsOmitted?: number;
+  /**
+   * Source-body characters lost. Not the same quantity as `charsOmitted`: a
+   * marker's own text is wire bytes, not input the turn lost. This is what
+   * `truncated` is defined on.
+   */
+  readonly omittedBodyChars?: number;
   /** Whole transcript blocks the cap dropped. */
   readonly blocksDropped?: number;
   /** Role headers rewritten inside tool bodies; a defense counter, not a loss. */
@@ -58,6 +67,22 @@ export interface UsageEntry {
   readonly imageBytes?: number;
   /** How the replay budget was derived. `legacy` is the fixed 120k/8k pair. */
   readonly budgetBasis?: "legacy" | "plan";
+  /** Eviction level of the full-seed render; absent on delta steps (L4c). */
+  readonly level?: number;
+  /** Sparse loss ledger: one entry per turn that lost source bytes (P-25). */
+  readonly actions?: readonly {
+    readonly turn: string;
+    readonly action: "clipped" | "dropped";
+    readonly chars: number;
+  }[];
+  /** The renderer's accounting verdict. Arithmetic, not accuracy or legibility. */
+  readonly auditOk?: boolean;
+  /** Whole turns dropped; carried by the gap marker, not by `actions`. */
+  readonly turnsOmitted?: number;
+  /** Whether the eviction seam moved relative to the previous render. */
+  readonly seamMoved?: boolean;
+  /** A loss was disclosed into a budget too small to hold the marker. */
+  readonly budgetUnachievable?: boolean;
   /** sha256 of the system text. Never the text itself; used for E2 churn. */
   readonly systemHash?: string | null;
   /** sha256 of the agent/instruction preamble. Never the text itself. */
