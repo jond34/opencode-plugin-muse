@@ -17,6 +17,7 @@ import type {
 } from "./contract/index.js";
 import { HarnessError, nativeRef } from "./contract/index.js";
 import { MspError } from "@muse-code/sdk";
+import { isProvenUnsentSteerError, ProvenUnsentSteerError } from "./msp-error-decision.js";
 import type { HostDeathReason, MuseNotification, NotificationSink } from "./host.js";
 import { startToolBridgeServer, normalizeToolName, BRIDGE_MCP_SERVER_NAME, type ToolBridgeServer } from "./bridge.js";
 import { MUSE_CAPABILITIES } from "./capabilities.js";
@@ -277,18 +278,6 @@ export function bounded<T>(
       (error) => finish(() => reject(error)),
     );
   });
-}
-
-/**
- * True when a command failure is a server-authored refusal.
- *
- * `Connection.command` only rejects with `MspError` for a parsed error frame:
- * the host received the command and judged it, so nothing was applied. A
- * deadline, EOF, transport failure, or ack mismatch is some other error and
- * proves nothing about whether the host executed the command.
- */
-export function isProvenUnsent(error: unknown): error is MspError {
-  return error instanceof MspError;
 }
 
 function now(): string {
@@ -851,6 +840,10 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
     const params: Record<string, unknown> = {
       sessionId: this.nativeId,
       ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+      // A start that follows a proven-unsent steer must never land as a silent
+      // second turn on a stale host: `queue` would do exactly that. `steer`
+      // folds the text into the still-live turn instead.
+      ...(input.afterProvenUnsentSteer ? { ifBusy: "steer" } : {}),
       input: toTurnInputParts(input.message),
     };
     let result: Record<string, unknown>;
@@ -907,16 +900,21 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
     // the turn that will carry this input, so adopting that id is honest: this
     // adapter does not queue behind a live turn (the guard above refuses that),
     // so the queued turn is this one starting late.
-    if (disposition === "queued" && acked !== undefined) {
+    // On an ordinary start `queued` is adopted; after a proven-unsent steer it
+    // is a failure, because a stale host that queues this input would deliver
+    // the same text as a second, later turn with no error to expose it.
+    const queuedAfterSteer = input.afterProvenUnsentSteer === true && disposition === "queued";
+    if (!queuedAfterSteer && disposition === "queued" && acked !== undefined) {
       // Fall through: the mapping below adopts `acked` as this turn's id.
-    } else if (disposition !== "started" || result?.startedNewTurn === false) {
+    } else if (queuedAfterSteer || disposition !== "started" || result?.startedNewTurn === false) {
       if (this.hostToNative.get(input.turnId) === commandId) this.hostToNative.delete(input.turnId);
       if (this.nativeToHost.get(commandId) === input.turnId) this.nativeToHost.delete(commandId);
       this.assumedTurnIds.delete(commandId);
       const reserved = this.turns.get(input.turnId);
       if (reserved !== undefined && !reserved.terminal) this.turns.delete(input.turnId);
-      const absorbed =
-        disposition === "queued"
+      const absorbed = queuedAfterSteer
+        ? `queued this input after a proven-unsent steer (${acked ?? "not yet named"}); no second turn was started`
+        : disposition === "queued"
           ? `queued this input for a later turn (${acked ?? "not yet named"})`
           : disposition === "steered"
             ? `absorbed this input into turn ${acked ?? "already running"}`
@@ -924,7 +922,7 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
       throw new HarnessError({
         code: "unsupported",
         adapterId: ADAPTER_ID,
-        retryable: true,
+        retryable: !queuedAfterSteer,
         message: `Muse ${absorbed}; this adapter runs one turn at a time, so steer instead`,
       });
     }
@@ -1218,21 +1216,33 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
     // can classify; it does not license a replay, because a timed-out steer
     // may already carry the input.
     const commandId = this.host.connection.mintCommandId();
-    await bounded(
-      this.host.connection.command(
+    try {
+      await bounded(
+        this.host.connection.command(
+          "turn/steer",
+          {
+            sessionId: this.nativeId,
+            expectedTurnId: nativeTurnId,
+            ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+            input: toTurnInputParts(input.message),
+          },
+          { commandId },
+        ),
+        this.host.ackDeadlineMs ?? DEFAULT_ACK_DEADLINE_MS,
+        signal,
         "turn/steer",
-        {
-          sessionId: this.nativeId,
-          expectedTurnId: nativeTurnId,
-          ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
-          input: toTurnInputParts(input.message),
-        },
-        { commandId },
-      ),
-      this.host.ackDeadlineMs ?? DEFAULT_ACK_DEADLINE_MS,
-      signal,
-      "turn/steer",
-    );
+      );
+    } catch (error) {
+      // Widen the narrow allowlist into a marker the language layer can act on.
+      // Every other failure — including a `commandRejected` with an
+      // uncertainty field or a different/missing command id — is rethrown
+      // unchanged so the caller keeps the active turn and fails closed. No
+      // steer is ever replayed here.
+      if (error instanceof MspError && isProvenUnsentSteerError(error, commandId)) {
+        throw new ProvenUnsentSteerError(error);
+      }
+      throw error;
+    }
   }
 
   async respondToRequest(input: HarnessRequestResponse): Promise<void> {

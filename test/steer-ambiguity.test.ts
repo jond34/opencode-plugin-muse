@@ -34,7 +34,11 @@ interface Stack {
 
 interface HostOptions {
   ackDeadlineMs?: number;
-  steer: (params: Record<string, unknown>, ctx: Context) => Promise<Record<string, unknown>>;
+  steer: (
+    params: Record<string, unknown>,
+    ctx: Context,
+    commandId: string | undefined,
+  ) => Promise<Record<string, unknown>>;
   interrupt?: (params: Record<string, unknown>, ctx: Context) => Promise<Record<string, unknown>>;
 }
 
@@ -70,14 +74,18 @@ function buildModel(options: HostOptions): Stack {
     ...(options.ackDeadlineMs === undefined ? {} : { ackDeadlineMs: options.ackDeadlineMs }),
     connection: {
       mintCommandId: () => `cmd-${counter++}`,
-      command: (method, params) => {
-        commands.push({ method, params });
+      command: (method, params, callOptions) => {
+        commands.push({
+          method,
+          params,
+          ...(callOptions?.commandId === undefined ? {} : { commandId: callOptions.commandId }),
+        });
         if (method === "turn/start") {
           starts += 1;
           appliedStart.push(textOfInput(params));
           return Promise.resolve({ turnId: `native-${starts}` });
         }
-        if (method === "turn/steer") return options.steer(params, ctx);
+        if (method === "turn/steer") return options.steer(params, ctx, callOptions?.commandId);
         if (method === "turn/interrupt") {
           return options.interrupt?.(params, ctx) ?? Promise.resolve({});
         }
@@ -174,15 +182,17 @@ function steerSucceeded(text: string, applied: string[], ctx: Context): Promise<
 describe("turn/steer acknowledgement ambiguity", () => {
   test("(a) a proven-unsent MspError falls through to exactly one start", async () => {
     const stack = buildModel({
-      steer: async (params, ctx) => {
-        // The host judged the steer and applied nothing: the target turn had
-        // already ended (its completion arrived first).
+      steer: async (params, ctx, commandId) => {
+        // The host rejected the exact steer before applying anything: the
+        // target turn had already ended (its completion arrived first). The
+        // narrow allowlist needs the matching command id and no uncertainty
+        // field, so neither `reason` nor `stopRefusal` is present here.
         ctx.emit(completed("native-1").method, completed("native-1").params);
         await tick();
         throw new MspError({
           code: -32030,
           message: "turn is not running",
-          data: { kind: "commandRejected", reason: "turn_not_running" },
+          data: { kind: "commandRejected", commandId },
         });
       },
     });

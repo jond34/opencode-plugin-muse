@@ -25,7 +25,8 @@ import {
 import { nativeHistoryEnabled } from "./flags.js";
 import { decideHistory, isToolOnlyRewrite } from "./history.js";
 import { recoverOutcomes } from "./journal.js";
-import { bounded, DEFAULT_ACK_DEADLINE_MS, isProvenUnsent } from "./session.js";
+import { bounded, DEFAULT_ACK_DEADLINE_MS } from "./session.js";
+import { ProvenUnsentSteerError } from "./msp-error-decision.js";
 import type { LiveSession, MuseSessionRegistry, ToolDefinition } from "./session-registry.js";
 import { toAIUsage } from "./session-registry.js";
 import {
@@ -498,6 +499,7 @@ export class MuseLanguageModel implements LanguageModelV3 {
       // before the ack is read, and `hasActiveTurn` is then false for a message
       // the host already holds. Only a proven-unsent refusal reopens this gate.
       let startAllowed = true;
+      let steerProvenUnsent = false;
       if (running !== null) {
         startAllowed = false;
         // OpenCode promotes input that arrives mid-turn as a steer. Dropping
@@ -524,14 +526,17 @@ export class MuseLanguageModel implements LanguageModelV3 {
           seedIdentityHash = probe.identity;
           seedBodyChars = probe.chars;
         } catch (error) {
-          // Only a server-authored error is proof that the host judged this
-          // steer and applied nothing. A deadline, EOF, transport failure, or
-          // ack mismatch leaves the input ambiguous: it may already be in the
-          // running turn. Starting a turn now would deliver it twice, so that
-          // step fails instead and keeps the active turn it cannot disprove.
-          if (isProvenUnsent(error)) {
+          // Only the narrow allowlist proves this steer was rejected before
+          // application; the adapter marks exactly that case. A deadline, EOF,
+          // transport failure, or any other MSP error leaves the input
+          // ambiguous: it may already be in the running turn. Starting a turn
+          // now would deliver it twice, so that step fails instead and keeps
+          // the active turn it cannot disprove.
+          if (error instanceof ProvenUnsentSteerError) {
             // Proven unsent: the targeted turn is gone, so the message still
-            // needs a turn of its own below.
+            // needs a turn of its own below — with `ifBusy: "steer"` so a
+            // stale host cannot queue it as a silent second turn.
+            steerProvenUnsent = true;
             startAllowed = true;
             live.setActiveTurn(false);
           } else if (!signal.aborted) {
@@ -631,6 +636,7 @@ export class MuseLanguageModel implements LanguageModelV3 {
           await live.muse.startTurn({
             turnId,
             signal,
+            ...(steerProvenUnsent ? { afterProvenUnsentSteer: true } : {}),
             ...(effort === undefined ? {} : { reasoningEffort: effort }),
             message: {
               content: [
