@@ -2,10 +2,12 @@ import { describe, expect, test } from "bun:test";
 import {
   DATA_REMINDER,
   ROLE_REPLACEMENT,
+  buildSourceIndex,
   neutralizeEnvelope,
   rewriteRoleHeaders,
   toolCallOpen,
   toolOutputOpen,
+  type SourceIndexInput,
 } from "../src/provenance.js";
 import { renderTranscriptDetailed } from "../src/transcript.js";
 
@@ -207,5 +209,112 @@ describe("rendered transcript", () => {
     expect(toolOutputOpen("x", "n<1>", "ok")).toContain('name="n&lt;1&gt;"');
     expect(toolCallOpen("x", "y")).toBe('[TOOL_CALL id="x" name="y"]');
     expect(toolCallOpen("x", "y", "unknown")).toBe('[TOOL_CALL id="x" name="y" status="unknown"]');
+  });
+});
+
+/**
+ * v22 B3: a source index is safe to hand downstream only when keys are unique,
+ * resolved paths are unique, and every path stays under the declared root.
+ * The checks are lexical and synchronous; no filesystem is consulted.
+ */
+function accepted(input: SourceIndexInput) {
+  const result = buildSourceIndex(input);
+  if (!result.ok) throw new Error(`expected acceptance, got ${result.refusal.code}: ${result.refusal.detail}`);
+  return result.index;
+}
+
+function refused(input: SourceIndexInput) {
+  const result = buildSourceIndex(input);
+  if (result.ok) throw new Error("expected refusal, got an index");
+  return result.refusal;
+}
+
+describe("source-index provenance containment", () => {
+  const root = "/work/in";
+
+  test("a duplicate key is refused even when the paths differ", () => {
+    const refusal = refused({
+      inputRoot: root,
+      entries: [
+        { key: "a", path: "one.json" },
+        { key: "a", path: "two.json" },
+      ],
+    });
+    expect(refusal.code).toBe("duplicate-key");
+    if (refusal.code === "duplicate-key") expect(refusal.key).toBe("a");
+  });
+
+  test("a duplicate entry is refused when two keys name the same file", () => {
+    const refusal = refused({
+      inputRoot: root,
+      entries: [
+        { key: "a", path: "one.json" },
+        { key: "b", path: "one.json" },
+      ],
+    });
+    expect(refusal.code).toBe("duplicate-entry");
+    if (refusal.code === "duplicate-entry") expect(refusal.otherKey).toBe("a");
+  });
+
+  test("duplicate entries are caught through ./ and ../ aliases too", () => {
+    const refusal = refused({
+      inputRoot: root,
+      entries: [
+        { key: "a", path: "sub/one.json" },
+        { key: "b", path: "sub/../sub/./one.json" },
+      ],
+    });
+    expect(refusal.code).toBe("duplicate-entry");
+  });
+
+  test("an in-root relative source is resolved under the root", () => {
+    const index = accepted({ inputRoot: root, entries: [{ key: "a", path: "notes.json" }] });
+    expect(index.inputRoot).toBe(root);
+    expect(index.entries).toEqual([
+      { key: "a", path: "notes.json", relativePath: "notes.json", resolvedPath: "/work/in/notes.json" },
+    ]);
+    expect(index.byKey.get("a")?.resolvedPath).toBe("/work/in/notes.json");
+  });
+
+  test("a nested in-root path is accepted with its relative and resolved forms", () => {
+    const index = accepted({
+      inputRoot: root,
+      entries: [{ key: "deep", path: "sub/dir/turn-7.json" }],
+    });
+    expect(index.entries[0]?.relativePath).toBe("sub/dir/turn-7.json");
+    expect(index.entries[0]?.resolvedPath).toBe("/work/in/sub/dir/turn-7.json");
+  });
+
+  test("a ../ escape is refused", () => {
+    for (const path of ["../secret.json", "dir/../../secret.json"]) {
+      const refusal = refused({ inputRoot: root, entries: [{ key: "a", path }] });
+      expect(refusal.code).toBe("escape");
+    }
+  });
+
+  test("an absolute escape is refused", () => {
+    for (const path of ["/etc/passwd", "C:/secret.json"]) {
+      const refusal = refused({ inputRoot: root, entries: [{ key: "a", path }] });
+      expect(refusal.code).toBe("escape");
+    }
+  });
+
+  test("an interior .. that stays in the root is accepted, not banned by string", () => {
+    const index = accepted({ inputRoot: root, entries: [{ key: "a", path: "sub/../notes.json" }] });
+    expect(index.entries[0]?.relativePath).toBe("notes.json");
+  });
+
+  test("a relative root is normalized and contained too", () => {
+    const index = accepted({ inputRoot: "in/../bank", entries: [{ key: "a", path: "case.json" }] });
+    expect(index.inputRoot).toBe("bank");
+    expect(index.entries[0]?.resolvedPath).toBe("bank/case.json");
+    expect(refused({ inputRoot: "bank", entries: [{ key: "a", path: "../secret" }] }).code).toBe("escape");
+  });
+
+  test("invalid roots and non-file paths are refused", () => {
+    expect(refused({ inputRoot: "/", entries: [] }).code).toBe("invalid-root");
+    expect(refused({ inputRoot: "/../in", entries: [] }).code).toBe("invalid-root");
+    expect(refused({ inputRoot: root, entries: [{ key: "a", path: "." }] }).code).toBe("invalid-path");
+    expect(accepted({ inputRoot: root, entries: [] }).entries).toEqual([]);
   });
 });

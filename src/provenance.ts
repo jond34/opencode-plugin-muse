@@ -193,3 +193,208 @@ export function escapeAttribute(value: string): string {
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;");
 }
+
+/**
+ * Source-index provenance containment (v22 lease B3).
+ *
+ * A source index maps caller-chosen keys to paths under one declared input
+ * root. Two failure modes make such an index unsafe to use as evidence: two
+ * entries claiming the same key (a reader cannot tell which file was read), and
+ * two keys pointing at the same file (one source is counted twice). A path that
+ * climbs out of the root — `../secret`, `/etc/passwd`, a Windows drive or UNC —
+ * names evidence outside the declared inputs.
+ *
+ * This builder is pure and synchronous: it resolves paths lexically, with no
+ * filesystem, cwd, or provider access. It is a containment *claim about the
+ * index*, not a claim about the filesystem: a symlink under the root can still
+ * lead outside it, so the IO boundary must anchor with `realpath` separately.
+ * Paths use POSIX separators; backslashes are refused rather than guessed at,
+ * because a path that is inert on POSIX can escape the root on Windows.
+ */
+
+/** One entry of a caller-supplied source index. `path` is relative to the root. */
+export interface SourceIndexEntry {
+  readonly key: string;
+  readonly path: string;
+}
+
+export interface SourceIndexInput {
+  /** The declared input root, absolute (`/work/in`) or relative (`in`). */
+  readonly inputRoot: string;
+  readonly entries: readonly SourceIndexEntry[];
+}
+
+/** Every way the index is refused, with enough detail to name the bad entry. */
+export type SourceIndexRefusal =
+  | { readonly code: "invalid-root"; readonly detail: string }
+  | {
+      readonly code: "duplicate-key";
+      readonly key: string;
+      readonly path: string;
+      readonly detail: string;
+    }
+  | {
+      readonly code: "escape";
+      readonly key: string;
+      readonly path: string;
+      readonly detail: string;
+    }
+  | {
+      readonly code: "invalid-path";
+      readonly key: string;
+      readonly path: string;
+      readonly detail: string;
+    }
+  | { readonly code: "invalid-key"; readonly detail: string }
+  | {
+      readonly code: "duplicate-entry";
+      readonly key: string;
+      readonly otherKey: string;
+      readonly path: string;
+      readonly detail: string;
+    };
+
+/** A validated entry: the supplied path plus its normalized under-root forms. */
+export interface ResolvedSource {
+  readonly key: string;
+  /** The verbatim path from the entry, kept for audit. */
+  readonly path: string;
+  /** Normalized path relative to the root, POSIX separators, no leading `./`. */
+  readonly relativePath: string;
+  /** Root joined to the relative path; absolute iff `inputRoot` was absolute. */
+  readonly resolvedPath: string;
+}
+
+export interface SourceIndex {
+  /** Normalized root. Lexically resolved paths never leave it. */
+  readonly inputRoot: string;
+  readonly entries: readonly ResolvedSource[];
+  /** Key lookup, built only after every entry has passed. */
+  readonly byKey: ReadonlyMap<string, ResolvedSource>;
+}
+
+export type SourceIndexResult =
+  | { readonly ok: true; readonly index: SourceIndex }
+  | { readonly ok: false; readonly refusal: SourceIndexRefusal };
+
+type RootResult = { readonly ok: true; readonly path: string } | { readonly ok: false; readonly detail: string };
+
+/** Normalize the root without consulting the filesystem or cwd. */
+function normalizeRoot(input: string): RootResult {
+  if (typeof input !== "string" || input.length === 0) {
+    return { ok: false, detail: "inputRoot must be a non-empty string" };
+  }
+  if (input.includes("\0")) return { ok: false, detail: "inputRoot contains NUL" };
+  if (input.includes("\\")) {
+    return { ok: false, detail: "inputRoot contains a backslash; use POSIX separators" };
+  }
+  const segments: string[] = [];
+  for (const segment of input.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      if (segments.length === 0) return { ok: false, detail: "inputRoot escapes its own anchor" };
+      segments.pop();
+      continue;
+    }
+    segments.push(segment);
+  }
+  if (segments.length === 0) {
+    return { ok: false, detail: "inputRoot must name a directory, not / or ." };
+  }
+  return {
+    ok: true,
+    path: input.startsWith("/") ? `/${segments.join("/")}` : segments.join("/"),
+  };
+}
+
+/**
+ * Refuse, or return the under-root relative path. `..` is allowed only while
+ * there is a segment to pop: `dir/../a.json` stays in the root, a leading `..`
+ * does not. The distinction is containment, not a ban on the string `..`.
+ */
+function resolveRelative(input: string, key: string): SourceIndexRefusal | string {
+  if (typeof input !== "string" || input.length === 0) {
+    return { code: "invalid-path", key, path: String(input), detail: "path must be a non-empty string" };
+  }
+  if (input.includes("\0") || input.includes("\\")) {
+    return { code: "invalid-path", key, path: input, detail: "path contains NUL or a backslash" };
+  }
+  if (input.startsWith("/") || /^[A-Za-z]:/.test(input)) {
+    return { code: "escape", key, path: input, detail: "path is absolute" };
+  }
+  const segments: string[] = [];
+  for (const segment of input.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      if (segments.length === 0) {
+        return { code: "escape", key, path: input, detail: "path climbs above inputRoot" };
+      }
+      segments.pop();
+      continue;
+    }
+    segments.push(segment);
+  }
+  if (segments.length === 0) {
+    return { code: "invalid-path", key, path: input, detail: "path resolves to the root, not a source" };
+  }
+  return segments.join("/");
+}
+
+/**
+ * Build a source index or refuse it. First-match order is fixed: invalid root,
+ * then per entry — duplicate key, path escape/invalidity, duplicate resolved
+ * path. No partial index is returned: a refusal means no source was accepted.
+ */
+export function buildSourceIndex(input: SourceIndexInput): SourceIndexResult {
+  const parsedRoot = normalizeRoot(input?.inputRoot);
+  if (!parsedRoot.ok) return { ok: false, refusal: { code: "invalid-root", detail: parsedRoot.detail } };
+  if (input === null || typeof input !== "object") {
+    return { ok: false, refusal: { code: "invalid-root", detail: "input must be an object" } };
+  }
+  if (!Array.isArray(input.entries)) {
+    return { ok: false, refusal: { code: "invalid-root", detail: "entries must be an array" } };
+  }
+
+  const entries: ResolvedSource[] = [];
+  const byKey = new Map<string, ResolvedSource>();
+  const byPath = new Map<string, string>();
+  for (const entry of input.entries) {
+    const key = entry?.key;
+    if (typeof key !== "string" || key.length === 0) {
+      return { ok: false, refusal: { code: "invalid-key", detail: "key must be a non-empty string" } };
+    }
+    const priorKey = byKey.get(key);
+    if (priorKey !== undefined) {
+      return {
+        ok: false,
+        refusal: { code: "duplicate-key", key, path: String(entry.path), detail: `key already used by ${priorKey.path}` },
+      };
+    }
+    const relative = resolveRelative(entry.path, key);
+    if (typeof relative !== "string") return { ok: false, refusal: relative };
+    const resolvedPath = `${parsedRoot.path}/${relative}`;
+    const priorPath = byPath.get(resolvedPath);
+    if (priorPath !== undefined) {
+      return {
+        ok: false,
+        refusal: {
+          code: "duplicate-entry",
+          key,
+          otherKey: priorPath,
+          path: entry.path,
+          detail: `resolves to the same path as key ${priorPath}`,
+        },
+      };
+    }
+    const resolved: ResolvedSource = {
+      key,
+      path: entry.path,
+      relativePath: relative,
+      resolvedPath,
+    };
+    entries.push(resolved);
+    byKey.set(key, resolved);
+    byPath.set(resolvedPath, key);
+  }
+  return { ok: true, index: { inputRoot: parsedRoot.path, entries, byKey } };
+}
