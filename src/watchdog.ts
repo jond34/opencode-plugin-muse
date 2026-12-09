@@ -47,6 +47,12 @@ export const WATCHDOG_DEFAULTS: WatchdogConfig = {
   toolCeilingMs: 0,
 };
 
+// ponytail: warn/retry-cap/tool-ceiling stay env-readable only because the
+// documented MUSE_* variables are part of the 1.0 API (docs/compatibility.md).
+// They are internal calibration, not operator knobs: defaults live in
+// WATCHDOG_DEFAULTS above. Upgrade path: drop their env reads in the next
+// major; keep first-byte and idle as the two operator timeouts.
+
 /** Grace added to the host's own `retryDelayMs` when a retry extends the clock. */
 export const RETRY_GRACE_MS = 5_000;
 

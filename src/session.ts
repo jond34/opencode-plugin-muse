@@ -822,6 +822,10 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
     // above is check-before-await otherwise: a second submit arriving while
     // this command is in flight sees no turn yet, sends its own, and Muse
     // absorbs one into the other.
+    // ponytail: same-tick reservation bounds the duplicate-start race (G3);
+    // a submit landing across an await boundary can still double-send.
+    // Upgrade path: serialize startTurn on a per-session promise chain if
+    // the race ever bites in production.
     const reservation: ActiveTurn = {
       turn: {
         id: input.turnId,

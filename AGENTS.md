@@ -13,6 +13,12 @@ Muse Code as an opencode provider, built on the npm package
 - Only `plugin.ts` may import `@opencode/plugin`, and only `host.ts` may import
   `@muse-code/sdk`. Those two boundaries are what would let another client reuse
   the adapter without a rewrite.
+- The harness contract in `src/contract/` is frozen: no new surface until a
+  second production implementation exists. Test doubles do not justify
+  widening it.
+- No new `MUSE_*` environment variable without retiring one. The documented
+  variables are part of the 1.0 API (`docs/compatibility.md`); internal
+  calibration (watchdog warn/retry/ceiling) stays constant-only in new code.
 - `evidence/` holds inputs for the reproduction check, not runtime code, and is
   not published in the tarball.
 - Do not add a remote or publish without deciding the privacy of the commits
