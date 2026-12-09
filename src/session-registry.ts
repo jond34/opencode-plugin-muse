@@ -220,7 +220,8 @@ export function toAIUsage(usage: Usage): LanguageModelV3Usage {
 /**
  * One OpenCode chat session mapped to one Muse session.
  *
- * OpenCode owns the agent loop: each `doStream` call is one step. A step ends
+ * Muse owns the turn loop: each `doStream` call is one step of OpenCode's
+ * prompt loop. A step ends
  * when Muse parks on a tool call (the bridge emits a `tool-call` part and the
  * step finishes with `tool-calls`); OpenCode executes the tool and calls
  * `doStream` again with the result, which resolves the parked call and lets

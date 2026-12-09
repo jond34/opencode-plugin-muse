@@ -148,8 +148,9 @@ function functionTools(options: LanguageModelV3CallOptions): LanguageModelV3Func
 /**
  * Muse Code as an OpenCode language model.
  *
- * OpenCode owns the agent loop. Each `doStream` call is one step: the prompt
- * carries the conversation, Muse runs its own turn against it, and tool calls
+ * Muse owns the turn loop. Each `doStream` call is one step of OpenCode's
+ * prompt loop: the prompt carries the conversation, Muse runs its own turn
+ * against it (streaming tool calls as it goes), and tool calls
  * are surfaced as AI SDK `tool-call` parts so OpenCode executes them with its
  * own permission system and feeds the results back on the next step.
  */

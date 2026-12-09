@@ -6,7 +6,7 @@ CLI.
 
 [![npm version](https://img.shields.io/npm/v/@jonathand34/opencode-plugin-muse?label=npm)](https://www.npmjs.com/package/@jonathand34/opencode-plugin-muse)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/jond34/opencode-plugin-muse/blob/main/LICENSE)
-![tested pair](https://img.shields.io/badge/tested-opencode%202.4.1%20%C2%B7%20muse%201.4.25-lightgrey)
+![tested pair](https://img.shields.io/badge/tested-opencode%202.4.6%20%C2%B7%20muse%201.4.28-lightgrey)
 
 ## Install
 
@@ -27,7 +27,8 @@ Or pin it in `opencode.jsonc`:
 { "plugins": ["@jonathand34/opencode-plugin-muse@1.2.0"] }
 ```
 
-Needs opencode 2.x and Muse Code CLI 1.4.25 or newer, already logged in. If the
+Needs opencode 2.4.6 and Muse Code CLI 1.4.28 (the tested pair), already
+logged in. If the
 installer fails with `NpmInstallFailedError`, install the package and point a
 plugin file at it:
 
@@ -43,9 +44,10 @@ MIT.
 
 ## What you don't get
 
-opencode owns the loop, tools, permissions, transcript, and history; Muse
-supplies inference. A setting opencode would send to another provider but Muse's
-protocol has no field for is not forwarded. Nothing is silently approximated.
+Muse runs the turn loop and supplies inference; opencode executes the tools
+and owns permissions, transcript, and history. A setting opencode would send to
+another provider but Muse's protocol has no field for is not forwarded. Nothing
+is silently approximated.
 
 | Setting | What happens |
 |---|---|
@@ -55,6 +57,7 @@ protocol has no field for is not forwarded. Nothing is silently approximated.
 | Titles | Answered locally by the plugin; no Muse turn is spent. |
 | Model catalog | A snapshot taken at startup. A newly entitled model appears after a restart. |
 | Accounts | One signed-in identity per host. Switching means `muse logout`, a fresh login, and an opencode restart. |
+| API key (BYOK) | Not supported. There is no key lane: if Muse's attestation denies a request, the turn fails rather than degrading to a key. |
 | Attachments | Images only. No PDF or text-file surface. |
 | Offline | None. A turn needs a live host and the vendor. |
 | Windows | Best-effort. The offline suite passes, but the shutdown ladder has no graceful rung and the vendor's sandbox may ask for UAC consent at startup. |
@@ -85,8 +88,10 @@ unparseable value is ignored with a warning.
 
 ## How it works
 
-- opencode executes every tool call and keeps the permissions, transcript, and
-  history. Muse is a `LanguageModelV3` provider, not an agent.
+- Muse runs each turn: its loop streams tool calls, which opencode executes
+  under opencode's permissions; opencode keeps the transcript and history. The
+  plugin is a `LanguageModelV3` provider. Muse's own tools, workflows, and
+  subagents are off (below), so the loop it runs has only opencode's tools in it.
 - The plugin spawns `muse serve` over stdio and talks MSP to it. No Muse
   credential leaves the CLI: the API key opencode sees is a placeholder that is
   never sent to Muse.
@@ -111,9 +116,11 @@ plugin run and do not touch your Muse config.
 
 ## Safety
 
-opencode's base policy allows everything except `.env` reads, and every agent
-starts there. A fresh install therefore stops nothing a bridged call might do.
-Two mechanisms stop it, and they are not interchangeable.
+Authority order: the Muse side runs with `allowAll`, so opencode's policies and
+permissions are the only gate a bridged call meets. opencode's base policy
+allows everything except `.env` reads, and every agent starts there. A fresh
+install therefore stops nothing a bridged call might do. Two mechanisms stop
+it, and they are not interchangeable.
 
 `policies` is the recommended one: binary, never prompts, applied after agent
 rules and saved approvals.
