@@ -13,8 +13,9 @@ publish, a staged upload, a tag, or a push.
   carries the transcript-renderer rewrite (suffix retention with loss
   accounting), the media pipeline, and the pin bump to `@muse-code/sdk` 1.4.28
   / `@opencode/plugin` 2.4.6, live-smoked on OpenCode 2.4.6 / Muse CLI 1.4.28
-  on 2026-12-08. The `restart-live`/`fork-live` suites were quota-blocked
-  (429) that day and remain verified on the 1.4.25 pair.
+  on 2026-12-08. `restart-live`, `fork-live`, and `model-live` pass on that
+  pair; `containment-live`'s tool-call turn was quota-blocked (429, reset
+  2026-12-09T03:15:47Z) after its tool-listing turn proved bridge-only tools.
 - `1.1.0` adds the `/connect` `Muse Agent` row and the login status built on
   it; its record and hashes are in [`provenance.md`](provenance.md).
 - `1.0.1` is documentation-only: no source, `dist/`, dependency, export,
