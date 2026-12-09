@@ -28,10 +28,14 @@ The plugin compiles against the 2.4.6 plugin package and the 1.4.28 SDK. The
 checkout, OpenCode 2.4.6 / Muse CLI 1.4.28) returned an exact nonce on a simple
 turn and completed a bridged `write` plus bridged `shell` call whose file
 landed on disk byte-exact; `bun run doctor` reports the host schema fingerprint
-(`ae5eb5f0…`) matching the 1.4.28 SDK pin, so strict mode starts. The
-`restart-live` and `fork-live` suites could not complete that day: the
-subscription allowance was exhausted (429 `usage_limit`), so resume-after-restart
-and fork remain verified on the 1.4.25 pair (below), not on this one. X9a ran
+(`ae5eb5f0…`) matching the 1.4.28 SDK pin, so strict mode starts. On a same-day
+rerun after the allowance was restored, `restart-live` and `fork-live` pass on
+this pair, as does `model-live`; an earlier same-day run had failed both on
+429 `usage_limit`, not on the wire. `containment-live` is half-verified here:
+its tool-listing turn returns only `mcp__opencode.lookup` (no `muse.*` built-ins,
+no user MCP servers), and its tool-call turn then hit 429 `usage_limit` (window
+reset 2026-12-09T03:15:47Z), so the call half is owed a rerun after the reset.
+X9a ran
 it inside the 2.4.1 host on 2026-11-24: one simple turn, one bridged `shell`
 call, and one resumed turn all returned the expected nonce. A standalone 2.4.2
 TUI loaded this checkout on 2026-11-27 and completed a Muse turn, with the
