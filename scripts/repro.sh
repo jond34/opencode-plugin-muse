@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 # transcript-renderer rewrite, and the SDK 1.4.28 / plugin 2.4.6 pins. The
 # published 0.1.9 and 1.0.0/1.0.1/1.1.0 recorded hashes stay in
 # docs/provenance.md.
-EXPECTED=0c2af59889e0aeb73a6d92248cc122752c9f3d90420a6f40e6573c5e3cf72d46
+EXPECTED=cd20795318b8d13bbbc2ef88ec1225b9bd293fddd24b06d6d39617ce26f802a0
 
 [[ -f package-lock.json ]] || { echo "missing package-lock.json" >&2; exit 1; }
 
