@@ -1,14 +1,6 @@
 # Changelog
 
-## Unreleased
-
-### Changed
-
-- A rendered transcript now tells the truth about truncation at every
-  granularity. Each clipped block gets a leading marker with the omitted
-  character count, and `truncated` is true whenever any marker was emitted, not
-  only when a whole block was dropped. The ledger records `truncationKind`,
-  `markers`, `charsOmitted`, `blocksDropped`, `imageCount`, and `imageBytes`.
+## 1.2.0
 
 ### Fixed
 
@@ -37,10 +29,6 @@
   forward) is named in the text instead of vanishing without a trace.
 - An empty tool result is `status="unknown"` with an explicit empty body, never
   `status="ok"`.
-
-## 1.2.0
-
-### Fixed
 
 - A reseed keeps the newest user message when the transcript exceeds the replay
   budget. The renderer filled the budget from the start and dropped the tail, so
@@ -91,14 +79,17 @@
 
 ### Changed
 
-- The Muse SDK compile pin is 1.4.25 (was 1.4.24). The older SDK reported the
-  1.4.25 schema as a fingerprint mismatch (pinned `b7fb9137…`, served
+- The Muse SDK compile pin moved 1.4.24 → 1.4.25 → 1.4.28 and the
+  `@opencode/plugin` pin 2.3.2 → 2.4.6. Each older SDK reported the installed
+  CLI's schema as a fingerprint mismatch (1.4.24: pinned `b7fb9137…`, served
   `6bf51806…`), so `MUSE_STRICT_HOST=1` refused the installed CLI and
-  `bun run doctor` warned on every run. With 1.4.25 the fingerprint matches and
-  strict mode starts. The `@opencode/plugin` pin stays 2.3.2: the 2.4.2 type
-  surface adds only an experimental automation domain, tool codemode generics,
-  and a video attachment kind, none of which this plugin uses. The permission
-  domain is already in 2.3.2, so bumping would not change that surface either.
+  `bun run doctor` warned on every run. With 1.4.28 the fingerprint
+  (`ae5eb5f0…`) matches the installed Muse CLI 1.4.28 and strict mode starts
+  again. The 1.4.25 step also kept the plugin pin at 2.3.2 because the 2.4.2
+  type surface added only surface this plugin does not use; the 2.4.6 pin is a
+  clean compile against the live-tested host (OpenCode 2.4.6), verified by the
+  offline suite and a live smoke on 2026-12-08 (exact nonce; bridged `write`
+  and `shell` verified on disk).
 - `bun run doctor` prints the contributor mode the plugin will actually use.
   It used to echo the raw `MUSE_CONTRIBUTOR_MODE` string, so `yes` showed as
   `yes` while the plugin ran with it off; it now prints `on` or `off`.
@@ -125,6 +116,19 @@
   stay local: a Muse title measured 2,051 input tokens and 2.4 s per session
   over 10/10 turns, ten times the pre-registered cost bound, so no model-title
   path is offered.
+- A rendered transcript now tells the truth about truncation at every
+  granularity. Each clipped block gets a leading marker with the omitted
+  character count, and `truncated` is true whenever any marker was emitted, not
+  only when a whole block was dropped. The ledger records `truncationKind`,
+  `markers`, `charsOmitted`, `blocksDropped`, `imageCount`, and `imageBytes`.
+  The renderer now retains the newest suffix behind an omission ladder, keeps
+  the system prompt whole, treats a tool call and its result as one unit, and
+  escapes tool output that would close its own envelope.
+- The documentation now states loop ownership correctly: Muse runs the turn
+  loop; opencode executes the tools and owns permissions, transcript, and
+  history. The model-facing control prompt says the same. There is still no
+  API-key (BYOK) lane: an attestation denial fails the turn rather than
+  degrading to a key.
 
 ## 1.1.0
 

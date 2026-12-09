@@ -89,18 +89,19 @@ artifact is the reproduced build and not a rebuild of it.
 
 Prepared 1.2.0 (base + patches 1-5, the `/connect` and allowance changes, the
 1.2.0 fixes, the doctor capability removal, the queued-turn ack, the local title
-unwrapping, the price declaration, the 1.4.25 schema pin, the queued-reclaim
-handler, and the reseed follow-up retention):
+unwrapping, the price declaration, the queued-reclaim handler, the reseed
+follow-up retention, the transcript-renderer rewrite with loss accounting, the
+media pipeline, and the `@muse-code/sdk` 1.4.28 / `@opencode/plugin` 2.4.6 pins):
 
 ```text
-027f9ae128ee4d36491c22c655ed0b282376a0d0ddb50fc12b4bc50d71569743
+0c2af59889e0aeb73a6d92248cc122752c9f3d90420a6f40e6573c5e3cf72d46
 ```
 
-168 files, built from the committed lockfile with node 24.22.1, npm 11.19.1, and
+212 files, built from the committed lockfile with node 24.22.1, npm 11.19.1, and
 tsc 5.9.3. `bash scripts/repro.sh` compares the rebuilt `dist/` against this
-hash. An earlier 1.2.0 stage was built before the queued-turn, title, and price
-fixes and is not this tree; a stage must be approved before a tarball record
-exists.
+hash. An earlier 1.2.0 candidate (`027f9ae1…`, 168 files, SDK 1.4.25 pin) was
+built before the renderer rewrite and the pin bump and is not this tree; a
+stage must be approved before a tarball record exists.
 
 Historical tree (base + patches 1-5) at `bcfabcb`, earlier record:
 

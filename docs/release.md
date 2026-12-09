@@ -9,7 +9,12 @@ publish, a staged upload, a tag, or a push.
 - npm `latest` is `1.1.0`, published 2026-11-25 from commit
   `0f04fbd9245da10bc42a40c572429bd2bb7c6b16`. The tags are `v0.1.12`, `v1.0.0`,
   `v1.0.1`, and `v1.1.0`; `v1.0.0`, `v1.0.1`, and `v1.1.0` have immutable
-  GitHub Releases. The tree is `1.2.0`, prepared and not yet published.
+  GitHub Releases. The tree is `1.2.0`, prepared and not yet published: it
+  carries the transcript-renderer rewrite (suffix retention with loss
+  accounting), the media pipeline, and the pin bump to `@muse-code/sdk` 1.4.28
+  / `@opencode/plugin` 2.4.6, live-smoked on OpenCode 2.4.6 / Muse CLI 1.4.28
+  on 2026-12-08. The `restart-live`/`fork-live` suites were quota-blocked
+  (429) that day and remain verified on the 1.4.25 pair.
 - `1.1.0` adds the `/connect` `Muse Agent` row and the login status built on
   it; its record and hashes are in [`provenance.md`](provenance.md).
 - `1.0.1` is documentation-only: no source, `dist/`, dependency, export,
@@ -43,7 +48,9 @@ publish, a staged upload, a tag, or a push.
 
 Re-run E65/E65b when a Muse release changes plugin approval loading for `muse
 serve`, or when `hook/list` exposes a per-plugin trust status or hash — on the
-next Muse minor after 1.4.25, or by 2027-02-28, whichever is sooner. If the
+next Muse minor after 1.4.25, or by 2027-02-28, whichever is sooner. The trigger
+fired with CLI 1.4.28 (2026-12-08): the recheck is owed, P1 A stands meanwhile,
+and `bun run doctor` reports no installed plugin handlers. If the
 private host starts reading the user's approvals, re-open P1 and implement the
 `plugin` gate. Until then P1 A stands: the allow stays, and the doctor and this
 page carry the caveat.
