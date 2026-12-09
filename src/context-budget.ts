@@ -10,7 +10,11 @@ import {
  *
  * The legacy basis is the pair the renderer has always used: 120k characters
  * total and an 8k cap per tool call or result. It is a character proxy, not a
- * token count. The token fields beside it are plumbing: they name the window,
+ * token count.
+ * ponytail: the character proxy stands in for token counting on the legacy
+ * basis; its ceiling is mis-sized replays on dense or non-Latin text.
+ * Upgrade path: measured chars-per-token per class (the priors below), then
+ * drop the legacy basis. The token fields beside it are plumbing: they name the window,
  * the reserves, and the estimate a caller used so a ledger row can say which
  * one produced the decision. They are not a measured accuracy claim.
  *

@@ -6,6 +6,10 @@
  * This directory is the spec; the implementation one level up reuses the same
  * basenames (`adapter`, `capabilities`, `events`) on purpose. Import from this
  * file, not from the sibling modules.
+ *
+ * Frozen surface: this contract has one production implementation. Do not add
+ * members until a second production implementation exists; test doubles are
+ * not a reason to widen it. (Guardrail adopted 2026-12-08.)
  */
 export type {
   HarnessAdapter,
