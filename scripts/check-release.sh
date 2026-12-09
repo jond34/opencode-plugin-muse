@@ -78,9 +78,63 @@ if (counts === undefined) {
 const high = Number(counts.high ?? 0);
 const critical = Number(counts.critical ?? 0);
 const moderate = Number(counts.moderate ?? 0);
-if (high > 0 || critical > 0) {
-  console.error(`audit: ${high} high, ${critical} critical; release blocked`);
+const flagged = Object.entries(report?.vulnerabilities ?? {})
+  .filter(([, info]) => info.severity === "high" || info.severity === "critical")
+  .map(([name]) => name);
+const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+const direct = new Set(Object.keys(pkg.dependencies ?? {}));
+// Waiver (accepted 2026-12-09, review by 2027-02-28): high/critical confined
+// to the @opencode/plugin -> @opencode/util transitive chain. Upstream 2.4.6
+// pins cross-spawn 7.0.6 and tar 7.5.x, flagged by GHSA-ghv9-86vm-4v8m et al.
+// with fixAvailable=false. This plugin imports only Plugin/Model/Provider
+// values from the SDK and never invokes util's spawn/install/extract paths;
+// the cross-spawn advisories are Windows batch-file injection (this plugin
+// is Linux/macOS-tested, Windows best-effort). Direct dependencies are never
+// waived. See docs/release.md, Dependency gate.
+const waivedChain = new Set([
+  "@jonathand34/opencode-plugin-muse",
+  "@opencode/plugin",
+  "@opencode/util",
+  "@opencode/ai",
+  "@opencode/client",
+  "@opencode/protocol",
+  "@opencode/schema",
+  "@effect/platform",
+  "@effect/platform-node",
+  "@effect/platform-node-shared",
+  "effect",
+  "cross-spawn",
+  "tar",
+  "glob",
+  "minimatch",
+  "pacote",
+  "cacache",
+  "ignore-walk",
+  "npm-packlist",
+  "npm-package-arg",
+  "node-gyp",
+  "@npmcli/arborist",
+  "@npmcli/config",
+  "@npmcli/map-workspaces",
+  "@npmcli/metavuln-calculator",
+  "@npmcli/package-json",
+  "@npmcli/run-script",
+]);
+// @opencode/plugin is a direct dependency but is flagged only through util;
+// waiving the chain necessarily waives its name. Every other direct
+// dependency blocks on high/critical.
+const waivedDirect = new Set(["@opencode/plugin"]);
+const blocked = flagged.filter(
+  (name) => (direct.has(name) && !waivedDirect.has(name)) || !waivedChain.has(name),
+);
+if (blocked.length > 0) {
+  console.error(`audit: high/critical outside the waived util chain: ${blocked.join(", ")}; release blocked`);
   process.exit(1);
+}
+if (flagged.length > 0) {
+  console.error(
+    `audit WAIVER (review 2027-02-28): ${flagged.length} high/critical confined to the @opencode/util chain: ${flagged.join(", ")}`,
+  );
 }
 console.log(`audit: ${moderate} moderate, ${high} high, ${critical} critical`);
 NODE

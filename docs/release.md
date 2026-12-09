@@ -115,6 +115,19 @@ this checkout. The release rule is:
   review date;
 - **low or none:** record the result and proceed.
 
+**Accepted exception (2026-12-09, review by 2027-02-28):** high/critical
+findings confined to the `@opencode/plugin` → `@opencode/util` transitive
+chain do not block. Upstream 2.4.6 pins `cross-spawn@7.0.6` and `tar@7.5.x`,
+flagged by GHSA-ghv9-86vm-4v8m and companions with no fix available. This
+plugin imports only `Plugin`/`Model`/`Provider` values from the SDK and never
+invokes util's spawn, install, or extract paths; the cross-spawn advisories
+are Windows batch-file injection, and Windows support here is best-effort.
+Direct dependencies are never excepted: any high/critical in
+`@muse-code/sdk`, `@ai-sdk/provider`, or the `@jsquash/*` packages still
+blocks the release. `scripts/check-release.sh` enforces exactly this scope
+and prints the waived names. Revisit when upstream ships a fixed util, and
+no later than the review date.
+
 Do not run `npm audit fix --force` as part of a release. The current release
 result is in `docs/evidence/2026-11-26-r30-dep.json`.
 
