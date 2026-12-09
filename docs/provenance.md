@@ -94,14 +94,15 @@ follow-up retention, the transcript-renderer rewrite with loss accounting, the
 media pipeline, and the `@muse-code/sdk` 1.4.28 / `@opencode/plugin` 2.4.6 pins):
 
 ```text
-0c2af59889e0aeb73a6d92248cc122752c9f3d90420a6f40e6573c5e3cf72d46
+cd20795318b8d13bbbc2ef88ec1225b9bd293fddd24b06d6d39617ce26f802a0
 ```
 
 212 files, built from the committed lockfile with node 24.22.1, npm 11.19.1, and
 tsc 5.9.3. `bash scripts/repro.sh` compares the rebuilt `dist/` against this
-hash. An earlier 1.2.0 candidate (`027f9ae1…`, 168 files, SDK 1.4.25 pin) was
-built before the renderer rewrite and the pin bump and is not this tree; a
-stage must be approved before a tarball record exists.
+hash. Earlier 1.2.0 candidates (`027f9ae1…`, 168 files, SDK 1.4.25 pin, before
+the renderer rewrite and pin bump; `0c2af598…`, 212 files, before the
+comment-only ponytail markers, which tsc preserves in emit) are not this tree;
+a stage must be approved before a tarball record exists.
 
 Historical tree (base + patches 1-5) at `bcfabcb`, earlier record:
 
