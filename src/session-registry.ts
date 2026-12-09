@@ -1,8 +1,11 @@
 import type { LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/provider";
 import type { HarnessEvent, HarnessFailure, HarnessToolBridge, HarnessToolResult } from "./contract/index.js";
 import type { LanguageAdapter, LanguageSession } from "./language.js";
+import type { Action, Level, RenderMemory } from "./render-plan.js";
 import type { HistoryCompactedEvent } from "./session.js";
+import type { TruncationKind } from "./transcript.js";
 import { StreamConverter } from "./convert.js";
+import { openJournal, type Journal, type JournalCall } from "./journal.js";
 import { appendLedgerRow, appendUsage, type HistoryRow } from "./usage-ledger.js";
 import {
   decidePromptPolicy,
@@ -89,7 +92,87 @@ export interface StepStats {
   readonly renderedChars: number;
   readonly promptMessages: number;
   readonly toolBlocks: number;
+  /** True when any omission marker was emitted, at any granularity. */
   readonly truncated: boolean;
+  readonly truncationKind?: TruncationKind;
+  readonly markers?: number;
+  readonly charsOmitted?: number;
+  /** Source-body characters lost. `charsOmitted` is the wire length; this is the input. */
+  readonly omittedBodyChars?: number;
+  readonly blocksDropped?: number;
+  /** Role headers rewritten inside tool bodies (T6b). */
+  readonly headerRewrites?: number;
+  readonly imageCount?: number;
+  readonly imageBytes?: number;
+  /**
+   * Coarse legacy switch, kept for rows written before the token basis
+   * existed. New code reads `basis`; this stays `plan` for every non-legacy
+   * basis so an old consumer still sees "not the fixed pair".
+   */
+  readonly budgetBasis?: "legacy" | "plan";
+  /** Which rule produced the budget: host snapshot, prior, override, legacy. */
+  readonly basis?: "host" | "prior" | "legacy" | "override";
+  /** Estimated input tokens (host used + delta, or the prior over the body). */
+  readonly estimatedInputTokens?: number;
+  /** Host-reported context high-water mark. Never billed input. */
+  readonly usedTokens?: number;
+  /**
+   * L4c: the eviction level of the full-seed render this step delivered, and
+   * the sparse loss ledger beside it. Present only on a full seed: a delta
+   * sends one turn, not a render, so its zeros would read as "nothing lost".
+   */
+  readonly level?: Level;
+  readonly actions?: readonly Action[];
+  /**
+   * The renderer's own accounting verdict (L4a) for the body it just built.
+   * It proves the counters add up; it says nothing about whether the text is
+   * accurate or whether the model read it.
+   */
+  readonly auditOk?: boolean;
+  /** Whole turns the cap dropped. Carried by the gap marker, not by `actions`. */
+  readonly turnsOmitted?: number;
+  /** Whether the eviction seam moved relative to the previous render. */
+  readonly seamMoved?: boolean;
+  /** True when a loss was disclosed into a budget too small to hold it. */
+  readonly budgetUnachievable?: boolean;
+  /** sha256 of the system text; never the text itself. Starts E2. */
+  readonly systemHash?: string | null;
+  /** sha256 of the agent/instruction preamble; never the text itself. */
+  readonly preambleHash?: string | null;
+  /**
+   * The render identity of the transcript this step delivered: one hash over
+   * the body a fresh seed of the prompt would send, length-framed, with the
+   * prefix-affecting settings and image hashes folded in. Recorded on delta
+   * steps too: churn is a property of the conversation, not of the fragment.
+   * Null when the step delivered no turn.
+   */
+  readonly seedHash?: string | null;
+  /** Characters in the string `seedHash` hashed: the full-seed render. */
+  readonly seedBodyChars?: number;
+  /** Whether `renderedChars` counts the tool schemas (false today). */
+  readonly renderedCharsIncludesSchemas?: boolean;
+  /** The wire shape this step used. */
+  readonly endpointShape?: "messages" | "chat" | "responses" | "msp" | "unknown";
+  /** True when an offered tool was provider-hosted. */
+  readonly hostedTool?: boolean;
+  /** This step's seed identity differs from the session's previous one. */
+  readonly seedChanged?: boolean;
+  /** Which rule produced the reconciliation verdict. */
+  readonly seedBasis?: "hash" | "reconciled";
+  /** First fingerprint that differed when this step reseeded. */
+  readonly divergedAt?: number;
+  /**
+   * The layered request-prefix key, for churn attribution. `modelServed` is
+   * null until T8 pipes `session/tokenUsage.modelId`; it is never the requested
+   * id in disguise.
+   */
+  readonly prefixKey?: {
+    readonly modelRequested: string;
+    readonly modelServed: string | null;
+    readonly toolsHash: string;
+    readonly systemHash: string | null;
+    readonly preambleHash: string | null;
+  };
   readonly hostFingerprint: string | null;
   /**
    * Wall ms from the `turn/start` send to its ack, as this step waited; a
@@ -137,7 +220,8 @@ export function toAIUsage(usage: Usage): LanguageModelV3Usage {
 /**
  * One OpenCode chat session mapped to one Muse session.
  *
- * OpenCode owns the agent loop: each `doStream` call is one step. A step ends
+ * Muse owns the turn loop: each `doStream` call is one step of OpenCode's
+ * prompt loop. A step ends
  * when Muse parks on a tool call (the bridge emits a `tool-call` part and the
  * step finishes with `tool-calls`); OpenCode executes the tool and calls
  * `doStream` again with the result, which resolves the parked call and lets
@@ -158,6 +242,8 @@ export class LiveSession {
   private lastPromptLength = 0;
   private transcript: string[] = [];
   private compactions: string[] = [];
+  private renderMemoryValue: RenderMemory | undefined;
+  private seedHashValue: string | null = null;
   private counter = 0;
   private parkTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
@@ -180,10 +266,18 @@ export class LiveSession {
     hostFingerprint: null,
   };
   private stepStartedAt = 0;
+  /**
+   * The served model reported by this step's own turn, resolved at its
+   * terminal. Null when the turn did not report one; never a previous turn's
+   * model and never the selected alias.
+   */
+  private stepServedModel: string | null = null;
   private turnToolCalls = 0;
   private compactionPendingValue = false;
   private nativeCheckpointValue = false;
   private lastCompactionValue: HistoryCompactedEvent | null = null;
+  /** Minted journal ids per provider call id, for the DONE join. */
+  private readonly journalCalls = new Map<string, JournalCall[]>();
 
   /** True until the first step seeds the prompt diff. */
   get isFresh(): boolean {
@@ -203,9 +297,18 @@ export class LiveSession {
     return this.nativeHasHistoryValue;
   }
 
-  /** Mark a just-rebuilt native session as carrying no prior context. */
+  /**
+   * Mark a just-rebuilt native session as carrying no prior context. The
+   * render memory goes with it: its seam and level described a different
+   * transcript, and reusing them would rewrite this seed's prefix for no
+   * reason (Q10).
+   */
   markNativeEmpty(): void {
     this.nativeHasHistoryValue = false;
+    this.renderMemoryValue = undefined;
+    // The old native session is gone, so "the bytes I last sent" no longer
+    // describe anything it holds. The next seed has no comparable predecessor.
+    this.seedHashValue = null;
   }
 
   /**
@@ -217,11 +320,19 @@ export class LiveSession {
    * that field.
    */
   prependPreamble(preamble: string): boolean {
-    if (preamble.length === 0) return false;
-    if (this.preamble === preamble && (this.preambleSent || this.nativeDeveloperPrompt)) return false;
+    if (!this.preambleWouldPrepend(preamble)) return false;
     this.preamble = preamble;
     this.preambleSent = true;
     return true;
+  }
+
+  /**
+   * Whether `prependPreamble` would add this value to the next new turn.
+   * Pure, so an admission check can price the preamble without moving state.
+   */
+  preambleWouldPrepend(preamble: string): boolean {
+    if (preamble.length === 0) return false;
+    return !(this.preamble === preamble && (this.preambleSent || this.nativeDeveloperPrompt));
   }
 
   constructor(
@@ -238,6 +349,13 @@ export class LiveSession {
      */
     nativeDeveloperPrompt = developerPrompt.trim().length > 0,
     private readonly strictContainment = false,
+    /**
+     * The durable record of logical tool calls. Absent when journaling is not
+     * configured (direct constructions, the fake harness without a store);
+     * every journal write is then skipped and the in-memory park is the only
+     * state, exactly as before.
+     */
+    private readonly journal?: Journal,
   ) {
     this.openCodeSessionId = openCodeSessionId;
     this.nativeHasHistoryValue = nativeHasHistory;
@@ -284,6 +402,33 @@ export class LiveSession {
     this.transcript = [...fingerprints];
   }
 
+  /**
+   * The seam and level the last full seed chose. Reusing it keeps the cached
+   * prefix stable across reseeds; a rebuilt native session starts from none,
+   * which is right because its cache is gone too.
+   */
+  get renderMemory(): RenderMemory | undefined {
+    return this.renderMemoryValue;
+  }
+
+  set renderMemory(value: RenderMemory | undefined) {
+    this.renderMemoryValue = value;
+  }
+
+  /**
+   * The render identity of the last transcript this session delivered, or null
+   * when it delivered none (or was rebuilt). Comparing it with the next one
+   * answers "did the seed material change", which is the only question a hash
+   * can answer; it is not a provider cache-hit predictor.
+   */
+  get seedHash(): string | null {
+    return this.seedHashValue;
+  }
+
+  set seedHash(value: string | null) {
+    this.seedHashValue = value;
+  }
+
   /** Compaction summaries this session produced, for rewrite detection. */
   get compactionFingerprints(): readonly string[] {
     return this.compactions;
@@ -326,8 +471,13 @@ export class LiveSession {
     return this.nativeCheckpointValue;
   }
 
+  /**
+   * The native window is now the history. A compaction rewrote the transcript
+   * the cached seam was chosen for, so the next seed picks a fresh one (Q10).
+   */
   markNativeCheckpoint(): void {
     this.nativeCheckpointValue = true;
+    this.renderMemoryValue = undefined;
   }
 
   /**
@@ -411,6 +561,11 @@ export class LiveSession {
           });
         }
         if (event.type === "turn.terminal") {
+          // Resolve identity before the step settles: the row is written by
+          // `endStep`, and the model must belong to the turn that just ended.
+          this.stepServedModel = this.muse.servedModelForTurn(
+            event.turn.nativeRef.id ?? event.turn.id,
+          );
           this.setActiveTurn(false);
           if (event.turn.status === "failed") {
             this.terminalError = new Error(event.failure?.message ?? "Muse turn failed");
@@ -576,6 +731,7 @@ export class LiveSession {
     this.stepReason = reason;
     this.stepStats = stats;
     this.stepStartedAt = Date.now();
+    this.stepServedModel = null;
   }
 
   /** Record a compaction or reseed explanation beside the turn rows. */
@@ -594,8 +750,32 @@ export class LiveSession {
     });
   }
 
-  /** Emit a tool call to OpenCode and park the step. */
+  /**
+   * Emit a tool call to OpenCode and park the step.
+   *
+   * The journal `INTENT` is written and fsynced before the part is enqueued:
+   * that is the last moment this process controls, and a failed write must
+   * refuse the dispatch rather than leave an unrecorded call in flight. The
+   * `ARMED` mark follows the enqueue; its failure cannot undo the dispatch and
+   * leaves the call `INTENT`, which is still unresolved and therefore unknown.
+   */
   emitToolCall(call: { toolCallId: string; toolName: string; input: unknown }): void {
+    let record: JournalCall | undefined;
+    if (this.journal) {
+      try {
+        record = this.journal.intent({
+          toolCallId: call.toolCallId,
+          tool: call.toolName,
+          input: call.input,
+          turn: this.currentTurnId,
+        });
+      } catch (error) {
+        // The bridge parks the call before it reaches this seam. A refused
+        // dispatch must not leave that promise parked with no part to answer.
+        this.pending.delete(call.toolCallId);
+        throw error;
+      }
+    }
     this.turnToolCalls += 1;
     this.enqueue({
       type: "tool-call",
@@ -603,6 +783,17 @@ export class LiveSession {
       toolName: call.toolName,
       input: typeof call.input === "string" ? call.input : JSON.stringify(call.input),
     });
+    if (record) {
+      const list = this.journalCalls.get(call.toolCallId);
+      if (list === undefined) this.journalCalls.set(call.toolCallId, [record]);
+      else list.push(record);
+      try {
+        this.journal?.armed(record);
+      } catch {
+        // The part is already handed off. The INTENT row remains, so the call
+        // is unresolved — the honest state — instead of a failed dispatch.
+      }
+    }
     this.schedulePark();
   }
 
@@ -699,6 +890,63 @@ export class LiveSession {
       promptMessages: this.stepStats.promptMessages,
       toolBlocks: this.stepStats.toolBlocks,
       truncated: this.stepStats.truncated,
+      ...(this.stepStats.truncationKind === undefined
+        ? {}
+        : { truncationKind: this.stepStats.truncationKind }),
+      ...(this.stepStats.markers === undefined ? {} : { markers: this.stepStats.markers }),
+      ...(this.stepStats.charsOmitted === undefined ? {} : { charsOmitted: this.stepStats.charsOmitted }),
+      ...(this.stepStats.omittedBodyChars === undefined
+        ? {}
+        : { omittedBodyChars: this.stepStats.omittedBodyChars }),
+      ...(this.stepStats.blocksDropped === undefined ? {} : { blocksDropped: this.stepStats.blocksDropped }),
+      ...(this.stepStats.headerRewrites === undefined
+        ? {}
+        : { headerRewrites: this.stepStats.headerRewrites }),
+      ...(this.stepStats.imageCount === undefined ? {} : { imageCount: this.stepStats.imageCount }),
+      ...(this.stepStats.imageBytes === undefined ? {} : { imageBytes: this.stepStats.imageBytes }),
+      ...(this.stepStats.budgetBasis === undefined ? {} : { budgetBasis: this.stepStats.budgetBasis }),
+      ...(this.stepStats.basis === undefined ? {} : { basis: this.stepStats.basis }),
+      ...(this.stepStats.estimatedInputTokens === undefined
+        ? {}
+        : { estimatedInputTokens: this.stepStats.estimatedInputTokens }),
+      ...(this.stepStats.usedTokens === undefined ? {} : { usedTokens: this.stepStats.usedTokens }),
+      ...(this.stepStats.level === undefined ? {} : { level: this.stepStats.level }),
+      ...(this.stepStats.actions === undefined ? {} : { actions: this.stepStats.actions }),
+      ...(this.stepStats.auditOk === undefined ? {} : { auditOk: this.stepStats.auditOk }),
+      ...(this.stepStats.turnsOmitted === undefined
+        ? {}
+        : { turnsOmitted: this.stepStats.turnsOmitted }),
+      ...(this.stepStats.seamMoved === undefined ? {} : { seamMoved: this.stepStats.seamMoved }),
+      ...(this.stepStats.budgetUnachievable === undefined
+        ? {}
+        : { budgetUnachievable: this.stepStats.budgetUnachievable }),
+      ...(this.stepStats.systemHash === undefined ? {} : { systemHash: this.stepStats.systemHash }),
+      ...(this.stepStats.preambleHash === undefined ? {} : { preambleHash: this.stepStats.preambleHash }),
+      ...(this.stepStats.seedHash === undefined ? {} : { seedHash: this.stepStats.seedHash }),
+      ...(this.stepStats.seedBodyChars === undefined
+        ? {}
+        : { seedBodyChars: this.stepStats.seedBodyChars }),
+      ...(this.stepStats.renderedCharsIncludesSchemas === undefined
+        ? {}
+        : { renderedCharsIncludesSchemas: this.stepStats.renderedCharsIncludesSchemas }),
+      ...(this.stepStats.endpointShape === undefined
+        ? {}
+        : { endpointShape: this.stepStats.endpointShape }),
+      ...(this.stepStats.hostedTool === undefined ? {} : { hostedTool: this.stepStats.hostedTool }),
+      ...(this.stepStats.seedChanged === undefined ? {} : { seedChanged: this.stepStats.seedChanged }),
+      ...(this.stepStats.seedBasis === undefined ? {} : { seedBasis: this.stepStats.seedBasis }),
+      ...(this.stepStats.divergedAt === undefined ? {} : { divergedAt: this.stepStats.divergedAt }),
+      ...(this.stepStats.prefixKey === undefined
+        ? {}
+        : {
+            prefixKey: {
+              ...this.stepStats.prefixKey,
+              // The prefix is built before the turn runs, so the served
+              // identity is only knowable once this step's own completion has
+              // reported it. Unknown stays null; the alias is never a fallback.
+              modelServed: this.stepServedModel,
+            },
+          }),
       hostFingerprint: this.stepStats.hostFingerprint,
       // Read-and-reset here, not at `beginStep`: a parked step writes no row, so
       // its fills belong to the next row that is. A row can therefore cover
@@ -710,10 +958,26 @@ export class LiveSession {
     });
   }
 
-  /** Resolve a parked tool call from an OpenCode tool result. */
+  /** Is this provider call id parked in this process right now? */
+  isPending(toolCallId: string): boolean {
+    return this.pending.has(toolCallId);
+  }
+
+  /**
+   * Resolve a parked tool call from an OpenCode tool result.
+   *
+   * `DONE` is written before the promise resolves, keyed by the minted journal
+   * id rather than the provider id. A journal failure therefore surfaces and
+   * leaves the call unresolved instead of pretending the result was recorded.
+   * Two logins of the same provider id are ambiguous: no row is closed.
+   */
   resolvePending(toolCallId: string, result: HarnessToolResult): void {
     const pending = this.pending.get(toolCallId);
     if (!pending) return;
+    const records = this.journalCalls.get(toolCallId) ?? [];
+    const record = records.length === 1 ? records[0] : undefined;
+    if (record !== undefined && this.journal) this.journal.done(record);
+    this.journalCalls.delete(toolCallId);
     this.pending.delete(toolCallId);
     pending.resolve(result);
   }
@@ -722,6 +986,8 @@ export class LiveSession {
   clearPending(error: Error): void {
     for (const pending of this.pending.values()) pending.reject(error);
     this.pending.clear();
+    // A rejected call has no result, so its journal row stays unresolved.
+    this.journalCalls.clear();
   }
 
   async close(): Promise<void> {
@@ -759,16 +1025,43 @@ export class MuseSessionRegistry {
   private readonly nativeCompactions = new Map<string, NativeCompactionMarker>();
   /** Tail of the in-flight `get` per opencode id, so one key opens once. */
   private readonly getChains = new Map<string, Promise<unknown>>();
+  private readonly journals = new Map<string, Journal>();
   private readonly adapter: LanguageAdapter;
   private readonly store: SessionStore | undefined;
+  private readonly journalFactory: ((sessionID: string) => Journal | undefined) | undefined;
   private hostFingerprintValue: string | null = null;
   private promptDeliveryValue: PromptDelivery = "unknown";
   private containmentModeValue: "strict" | "warn" | "off" = "warn";
   private turnObserverValue: ((failure: HarnessFailure | null) => void) | undefined;
 
-  constructor(adapter: LanguageAdapter, store?: SessionStore) {
+  constructor(
+    adapter: LanguageAdapter,
+    store?: SessionStore,
+    /**
+     * Overrides the journal backend (tests inject an in-memory one). The
+     * default is on only when the durable session store exists — the plugin's
+     * production wiring — and off under `NODE_ENV=test`, matching the ledger's
+     * rule that an offline test must not write durable state.
+     */
+    journalFactory?: (sessionID: string) => Journal | undefined,
+  ) {
     this.adapter = adapter;
     this.store = store;
+    this.journalFactory =
+      journalFactory ??
+      (store === undefined || process.env.NODE_ENV === "test"
+        ? undefined
+        : (sessionID: string) => openJournal(sessionID));
+  }
+
+  /** The journal for one OpenCode session, created on first use. */
+  journalFor(sessionID: string): Journal | undefined {
+    if (this.journalFactory === undefined) return undefined;
+    const cached = this.journals.get(sessionID);
+    if (cached !== undefined) return cached;
+    const journal = this.journalFactory(sessionID);
+    if (journal !== undefined) this.journals.set(sessionID, journal);
+    return journal;
   }
 
   /** Record the served schema fingerprint for ledger rows and containment. */
@@ -1004,6 +1297,7 @@ export class MuseSessionRegistry {
       own !== undefined,
       nativePrompt,
       this.containmentModeValue === "strict",
+      this.journalFor(openCodeSessionId),
     );
     live.onTurnTerminal = this.turnObserverValue;
     const transcript = parseFingerprints(await this.store?.get(storeKey(openCodeSessionId, ":transcript")));

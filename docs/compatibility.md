@@ -17,19 +17,27 @@ the native-history default are not promised.
 
 | Surface | Version | Role |
 | --- | --- | --- |
-| opencode host | 2.4.1 | live X9a/X9b, 2026-11-24 |
-| Muse Code CLI | 1.4.25 | live X9a/X9b, 2026-11-24 |
-| `@opencode/plugin` | 2.3.2 | compile pin |
-| `@muse-code/sdk` | 1.4.25 | compile pin |
+| opencode host | 2.4.6 | live CLI smoke, 2026-12-08 |
+| Muse Code CLI | 1.4.28 | live CLI smoke, 2026-12-08 |
+| `@opencode/plugin` | 2.4.6 | compile pin |
+| `@muse-code/sdk` | 1.4.28 | compile pin |
 | `/connect` integration entry | 1.1.0 | measured on host 2.4.1, 2026-11-25 |
 
-The plugin compiles against the 2.3.2 plugin package and the 1.4.25 SDK. X9a ran
+The plugin compiles against the 2.4.6 plugin package and the 1.4.28 SDK. The
+2026-12-08 live smoke on this pair (standalone `opencode run` against this
+checkout, OpenCode 2.4.6 / Muse CLI 1.4.28) returned an exact nonce on a simple
+turn and completed a bridged `write` plus bridged `shell` call whose file
+landed on disk byte-exact; `bun run doctor` reports the host schema fingerprint
+(`ae5eb5f0…`) matching the 1.4.28 SDK pin, so strict mode starts. The
+`restart-live` and `fork-live` suites could not complete that day: the
+subscription allowance was exhausted (429 `usage_limit`), so resume-after-restart
+and fork remain verified on the 1.4.25 pair (below), not on this one. X9a ran
 it inside the 2.4.1 host on 2026-11-24: one simple turn, one bridged `shell`
 call, and one resumed turn all returned the expected nonce. A standalone 2.4.2
 TUI loaded this checkout on 2026-11-27 and completed a Muse turn, with the
 variant picker and the derived title working; that is a smoke run, not a repeat
-of X9a, so the tested-pair badge still says 2.4.1. The 2.3.2/1.4.25 pair is a
-compile pin, not a live-tested pair in that run. On 2.4.1, `opencode models` did not list
+of X9a. The earlier 2.3.2/1.4.25 pair was a compile pin, not a live-tested pair
+in that run. On 2.4.1, `opencode models` did not list
 the plugin-injected `muse/*` provider, but `opencode run -m muse/muse-ember-1.0`
 resolved it and completed the turns; the models command is a display gap there,
 not the provider proof. X9b then ran `opencode plugin add

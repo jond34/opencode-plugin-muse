@@ -168,8 +168,8 @@ describe("reseed after a Muse compaction", () => {
 
     const starts = commands.filter((entry) => entry.method === "turn/start");
     const seeded = JSON.stringify(starts[starts.length - 1]?.params.input);
-    expect(seeded).toContain("<tool_call");
-    expect(seeded).toContain("<tool_result");
+    expect(seeded).toContain("[TOOL_CALL");
+    expect(seeded).toContain("[TOOL_OUTPUT");
     expect(seeded).toContain("first");
     expect(seeded).toContain("second");
     const live = registry.peek("oc");

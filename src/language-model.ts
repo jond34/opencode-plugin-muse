@@ -7,10 +7,26 @@ import type {
   LanguageModelV3StreamResult,
 } from "@ai-sdk/provider";
 import type { HarnessToolResult } from "./contract/index.js";
+import { base64ByteLength, toolResultContentParts } from "./attachments.js";
+import { audit } from "./audit.js";
+import { writeContextNotice } from "./context-notice.js";
+import { planBudget, type BudgetPlan } from "./context-budget.js";
+import { resolveModelLimits, type ModelLimits } from "./model-limits.js";
 import { resolveEffort, type ModelEffort } from "./effort.js";
-import { fingerprintTranscript, findCompactionFingerprint, reconcileTranscript } from "./fingerprint.js";
+import {
+  fingerprintTranscript,
+  findCompactionFingerprint,
+  firstDivergence,
+  reconcileTranscript,
+  seedIdentity,
+  sha256,
+  stableStringify,
+} from "./fingerprint.js";
 import { nativeHistoryEnabled } from "./flags.js";
 import { decideHistory, isToolOnlyRewrite } from "./history.js";
+import { recoverOutcomes } from "./journal.js";
+import { bounded, DEFAULT_ACK_DEADLINE_MS } from "./session.js";
+import { ProvenUnsentSteerError } from "./msp-error-decision.js";
 import type { LiveSession, MuseSessionRegistry, ToolDefinition } from "./session-registry.js";
 import { toAIUsage } from "./session-registry.js";
 import {
@@ -23,6 +39,7 @@ import {
 import {
   promptHasHistory,
   renderTranscriptDetailed,
+  type RenderOptions,
   type TranscriptRender,
 } from "./transcript.js";
 import { appendUsage } from "./usage-ledger.js";
@@ -40,7 +57,29 @@ export const AGENT_OPTION = "museAgent";
 export const INSTRUCTIONS_OPTION = "museInstructions";
 
 /** How a full seed is rendered; the bench injects a legacy arm here. */
-export type TranscriptRenderer = (prompt: LanguageModelV3Prompt) => TranscriptRender;
+export type TranscriptRenderer = (prompt: LanguageModelV3Prompt, options?: RenderOptions) => TranscriptRender;
+
+const EMPTY_RENDER: TranscriptRender = {
+  text: "",
+  toolBlocks: 0,
+  truncated: false,
+  markers: 0,
+  blockMarkers: 0,
+  gapMarkers: 0,
+  turnsOmitted: 0,
+  seamMoved: false,
+  charsOmitted: 0,
+  omittedBodyChars: 0,
+  inputChars: 0,
+  keptChars: 0,
+  markerChars: 0,
+  framingChars: 0,
+  renderedChars: 0,
+  blocksDropped: 0,
+  headerRewrites: 0,
+  truncationKind: "none",
+  actions: [],
+};
 
 /** Mirrors OpenCode's `SessionRequestKind`: only `primary` drives the live turn. */
 export type RequestKind = "primary" | "compaction" | "title" | "generate";
@@ -69,6 +108,7 @@ export function needsFullSeed(input: {
 /** Convert an AI SDK tool result into the harness bridge shape. */
 export function toToolResult(result: ToolResult): HarnessToolResult {
   const output = result.output as Record<string, unknown> | undefined;
+  const images: Array<{ type: "image"; mediaType: string; data: string }> = [];
   let text = "";
   if (output && typeof output === "object") {
     if ((output.type === "text" || output.type === "error-text") && typeof output.value === "string") {
@@ -77,13 +117,13 @@ export function toToolResult(result: ToolResult): HarnessToolResult {
       // A denied tool never ran; the reason is the whole answer.
       text = typeof output.reason === "string" ? output.reason : "Tool execution was denied by the user.";
     } else if (output.type === "content" && Array.isArray(output.value)) {
-      text = output.value
-        .map((part) =>
-          part && typeof part === "object" && (part as Record<string, unknown>).type === "text"
-            ? String((part as Record<string, unknown>).text ?? "")
-            : "",
-        )
-        .join("");
+      // A tool result can carry images. The bridge accepts image blocks, so a
+      // screenshot survives the delta path instead of being flattened to text.
+      const parsed = toolResultContentParts(output.value);
+      text = parsed?.text ?? "";
+      for (const image of parsed?.images ?? []) {
+        images.push({ type: "image", mediaType: image.mediaType, data: image.data });
+      }
     } else if (output.type === "json" || output.type === "error-json") {
       text = JSON.stringify(output.value);
     } else {
@@ -94,7 +134,11 @@ export function toToolResult(result: ToolResult): HarnessToolResult {
   }
   const isError =
     output?.type === "error-text" || output?.type === "error-json" || output?.type === "execution-denied";
-  return { content: [{ type: "text", text }], isError };
+  const content: Array<HarnessToolResult["content"][number]> = [];
+  if (text.length > 0) content.push({ type: "text", text });
+  else if (images.length === 0) content.push({ type: "text", text: "(no content was returned)" });
+  content.push(...images);
+  return { content, isError };
 }
 
 function functionTools(options: LanguageModelV3CallOptions): LanguageModelV3FunctionTool[] {
@@ -104,8 +148,9 @@ function functionTools(options: LanguageModelV3CallOptions): LanguageModelV3Func
 /**
  * Muse Code as an OpenCode language model.
  *
- * OpenCode owns the agent loop. Each `doStream` call is one step: the prompt
- * carries the conversation, Muse runs its own turn against it, and tool calls
+ * Muse owns the turn loop. Each `doStream` call is one step of OpenCode's
+ * prompt loop: the prompt carries the conversation, Muse runs its own turn
+ * against it (streaming tool calls as it goes), and tool calls
  * are surfaced as AI SDK `tool-call` parts so OpenCode executes them with its
  * own permission system and feeds the results back on the next step.
  */
@@ -133,6 +178,32 @@ export class MuseLanguageModel implements LanguageModelV3 {
 
   async doGenerate(_options: LanguageModelV3CallOptions): Promise<never> {
     throw new Error("Muse models only support streaming");
+  }
+
+  /**
+   * The window and output limits this request resolves to: an explicit
+   * `MUSE_CONTEXT_LIMIT`/`MUSE_OUTPUT_LIMIT` override, a catalog/table value,
+   * or the conservative fallback. A fallback window is unknown, not observed,
+   * so the planner labels it `legacy` rather than pretending to a token fit.
+   */
+  private modelLimits(): ModelLimits {
+    // OpenCode's provider options are the documented carrier here; a `limit`
+    // record is read too in case the host passes the model's resolved limits,
+    // so the output reserve is the real max output when it is visible. An
+    // absent record stays the conservative fallback, never a guess.
+    const rawLimit = this.settings.limit;
+    const limit =
+      typeof rawLimit === "object" && rawLimit !== null
+        ? (rawLimit as Record<string, unknown>)
+        : {};
+    return resolveModelLimits(
+      {
+        modelId: this.modelId,
+        contextLimit: limit.context ?? this.settings.contextLimit,
+        outputLimit: limit.output ?? this.settings.outputLimit,
+      },
+      process.env,
+    );
   }
 
   async doStream(options: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> {
@@ -194,7 +265,36 @@ export class MuseLanguageModel implements LanguageModelV3 {
       sessionTools,
       preamble,
     );
+    // A call the journal left unresolved is either answered by a result the
+    // incoming prompt already carries (mark it done, keep no content) or
+    // announced as an explicit unknown. Only calls that appear as tool calls
+    // in *this* prompt are eligible; old calls are never injected.
+    //
+    // The augmented prompt is used for rendering only. Slicing, prompt length,
+    // tool-result resolution and transcript fingerprints stay on the prompt
+    // OpenCode actually sent, so a synthetic message can never shift an index
+    // or become part of the stored reconciliation chain.
+    let renderPrompt: LanguageModelV3Prompt = options.prompt;
+    // Result ids whose body this process synthesized; the renderer labels them
+    // `unknown` rather than `ok`, so the header cannot contradict the text.
+    const unknownResultIds = new Set<string>();
+    const journal = this.registry.journalFor(sessionID);
+    if (journal !== undefined) {
+      const unresolved = journal
+        .unresolved()
+        .filter((call) => !live.isPending(call.toolCallId));
+      if (unresolved.length > 0) {
+        const recovery = recoverOutcomes(options.prompt, unresolved);
+        for (const call of recovery.completed) journal.done(call, "prompt");
+        for (const id of recovery.injected) unknownResultIds.add(id);
+        renderPrompt = recovery.prompt;
+      }
+    }
     let reseed = false;
+    // The identity of the last body this session sent. Captured before any
+    // rebuild: a rebuilt native session holds nothing, so it has no comparable
+    // predecessor (see `markNativeEmpty`).
+    const previousSeedHash = live.seedHash;
     const previous = [...live.transcriptFingerprints];
     const fingerprints = fingerprintTranscript(options.prompt);
     const toolOnly = isToolOnlyRewrite(previous, fingerprints);
@@ -268,6 +368,11 @@ export class MuseLanguageModel implements LanguageModelV3 {
     // next user turn below.
     const pressure = live.pressureReseed;
     let wasFresh = live.isFresh;
+    // The slice baseline is local until the turn is admitted. Committing
+    // `promptLength`/`markSeen` first would make a refused first step look
+    // already delivered, and the retry would send a delta where a full seed
+    // was needed.
+    let baseline = live.promptLength;
     if (wasFresh) {
       // A resumed session already holds the conversation Muse has seen, so
       // seed the diff just before the new user message.
@@ -276,20 +381,53 @@ export class MuseLanguageModel implements LanguageModelV3 {
       // instruction OpenCode appends at the step cap. Seeding past either one
       // would leave the step with nothing to send.
       const deliverable = last?.role === "user" || trailingInstruction(options.prompt) !== undefined;
-      live.promptLength = Math.max(0, options.prompt.length - (deliverable ? 1 : 0));
-      live.markSeen();
+      baseline = Math.max(0, options.prompt.length - (deliverable ? 1 : 0));
     }
     // The digest is the first message of the native window, so it must not be
     // sliced back in as a user turn. This also survives a restart, where the
     // resumed session already holds the digest. An untrusted checkpoint (a
     // rewind, or a legacy digest reseed) is different: the digest is history
     // that the full seed must carry, so the baseline stays at the last user.
-    if (nativeCheckpoint && checkpointIndex >= 0) live.promptLength = checkpointIndex + 1;
-    let fresh = options.prompt.slice(live.promptLength);
+    if (nativeCheckpoint && checkpointIndex >= 0) baseline = checkpointIndex + 1;
+    let fresh = options.prompt.slice(baseline);
 
     // A mid-session native rewrite is only safe to heal at a new user turn: a
     // tool-loop continuation may finish on Muse's summary, but the next user
     // message must start from opencode's whole transcript.
+    const systemText = options.prompt
+      .filter((message) => message.role === "system")
+      .map((message) => (typeof message.content === "string" ? message.content : ""))
+      .join("\n\n");
+    // Everything that reaches the provider prefix without appearing in the
+    // rendered body: the model, the effort, the tool choice, and the tool
+    // schemas. Hashing them separately is what makes a schema rename or a
+    // tool_choice flip count as a changed identity.
+    const seedSettings = {
+      effort: effort ?? "",
+      toolChoice: options.toolChoice?.type ?? "auto",
+      tools: sha256(stableStringify(toolDefs)),
+      system: sha256(systemText),
+      preamble: preamble.length > 0 ? sha256(preamble) : "",
+    };
+    // The identity of the body a fresh seed of this prompt would send. It is
+    // computed on delta steps too, because "did the seed material change" is a
+    // property of the whole prompt, not of the fragment this step happens to
+    // ship. Rendering is pure; the plan is ignored so this cannot move the
+    // remembered seam on a step that does not seed.
+    const seedIdentityFor = (text: string): string =>
+      seedIdentity({
+        rendered: text,
+        model: this.modelId,
+        settings: seedSettings,
+        images: allImages(options.prompt),
+      });
+    const probeSeedIdentity = (): { identity: string; chars: number } => {
+      const probe = this.render(renderPrompt, {
+        previous: live.renderMemory,
+        unknownToolResultIds: unknownResultIds,
+      });
+      return { identity: seedIdentityFor(probe.text), chars: probe.text.length };
+    };
     // A native checkpoint already holds the history. Rebuilding it here would
     // close the session Muse is holding the history in, so pressure and a
     // Muse-side compaction are not reasons to reseed.
@@ -305,8 +443,7 @@ export class MuseLanguageModel implements LanguageModelV3 {
       await rebuild();
       reseed = true;
       wasFresh = true;
-      live.markSeen();
-      live.promptLength = 0;
+      baseline = 0;
       fresh = options.prompt;
     }
 
@@ -324,12 +461,28 @@ export class MuseLanguageModel implements LanguageModelV3 {
     // Deliver a new user message: start a turn, or steer the running one.
     let seedFull = false;
     let seedReason = "first";
-    let rendered: TranscriptRender = { text: "", toolBlocks: 0, truncated: false };
+    let rendered: TranscriptRender = EMPTY_RENDER;
+    /** The plan this step is admitted under, once its body is known. */
+    let budget: BudgetPlan | undefined;
+    // Identity of the transcript this step delivers. It is the body a fresh
+    // seed of this prompt would send, even on a step that sends only a delta:
+    // the prefix Muse holds is the whole conversation, so a delta's wire body
+    // is not the thing that can bust a cache or repeat a seed. This is a
+    // *render* identity, not a provider cache-hit predictor.
+    let seedIdentityHash: string | null = null;
+    // Length of the exact string `seedIdentityHash` hashed. `renderedChars`
+    // counts the body actually sent, which for a delta is the new turn; this
+    // counts the full-seed render, so the two cannot silently be conflated.
+    let seedBodyChars: number | undefined;
     // Send-to-ack for a fresh turn, left unset by a steer. This is the wait the
     // ack deadline competes with, so it includes a replayed admission.
     let admitMs: number | undefined;
+    let imageCount = 0;
+    let imageBytes = 0;
     const turn = latestUserTurn(fresh) ?? trailingInstruction(fresh);
     if (turn) {
+      imageCount = turn.images.length;
+      imageBytes = turn.images.reduce((sum, image) => sum + base64ByteLength(image.data), 0);
       // OpenCode marks the final allowed step with `toolChoice: none` and
       // appends `MAX_STEPS_PROMPT`. Muse obeys that only when no turn is in
       // flight: after tool results it keeps calling tools, and OpenCode refuses
@@ -342,30 +495,59 @@ export class MuseLanguageModel implements LanguageModelV3 {
       // tools working on the next turn 12/12.
       if (options.toolChoice?.type === "none") await this.closeCappedTurn(live);
       const running = live.hasActiveTurn ? live.activeTurnId : null;
+      // A steer that was delivered — acked, or ambiguous with a host that may
+      // have applied it — must not also start a turn. The running turn can end
+      // before the ack is read, and `hasActiveTurn` is then false for a message
+      // the host already holds. Only a proven-unsent refusal reopens this gate.
+      let startAllowed = true;
+      let steerProvenUnsent = false;
       if (running !== null) {
+        startAllowed = false;
         // OpenCode promotes input that arrives mid-turn as a steer. Dropping
         // it would lose the message, so inject it into the running turn.
         try {
-          await live.muse.steerTurn({
-            turnId: running,
-            ...(effort === undefined ? {} : { reasoningEffort: effort }),
-            message: {
-              content: [
-                ...(turn.text.length > 0 ? [{ type: "text" as const, text: turn.text }] : []),
-                ...turn.images.map((image) => ({
-                  type: "image" as const,
-                  mediaType: image.mediaType,
-                  data: image.data,
-                })),
-              ],
+          await live.muse.steerTurn(
+            {
+              turnId: running,
+              ...(effort === undefined ? {} : { reasoningEffort: effort }),
+              message: {
+                content: [
+                  ...(turn.text.length > 0 ? [{ type: "text" as const, text: turn.text }] : []),
+                  ...turn.images.map((image) => ({
+                    type: "image" as const,
+                    mediaType: image.mediaType,
+                    data: image.data,
+                  })),
+                ],
+              },
             },
-          });
-        } catch {
-          // The turn ended before the steer landed; fall through to a new one.
-          live.setActiveTurn(false);
+            signal,
+          );
+          const probe = probeSeedIdentity();
+          seedIdentityHash = probe.identity;
+          seedBodyChars = probe.chars;
+        } catch (error) {
+          // Only the narrow allowlist proves this steer was rejected before
+          // application; the adapter marks exactly that case. A deadline, EOF,
+          // transport failure, or any other MSP error leaves the input
+          // ambiguous: it may already be in the running turn. Starting a turn
+          // now would deliver it twice, so that step fails instead and keeps
+          // the active turn it cannot disprove.
+          if (error instanceof ProvenUnsentSteerError) {
+            // Proven unsent: the targeted turn is gone, so the message still
+            // needs a turn of its own below — with `ifBusy: "steer"` so a
+            // stale host cannot queue it as a silent second turn.
+            steerProvenUnsent = true;
+            startAllowed = true;
+            live.setActiveTurn(false);
+          } else if (!signal.aborted) {
+            throw error;
+          }
+          // On abort the cancel path owns the turn; this step must not start
+          // one either.
         }
       }
-      if (!live.hasActiveTurn) {
+      if (startAllowed && !live.hasActiveTurn) {
         // After a rewrite, a Muse compaction, or on a forked session the native
         // session cannot be trusted to match the prompt, so seed it with the
         // whole conversation, tool calls and results included.
@@ -384,6 +566,42 @@ export class MuseLanguageModel implements LanguageModelV3 {
         });
         seedFull = decision.mode === "full";
         seedReason = decision.reason;
+        rendered = seedFull
+          ? this.render(renderPrompt, {
+              previous: live.renderMemory,
+              unknownToolResultIds: unknownResultIds,
+            })
+          : EMPTY_RENDER;
+        // Hash equality decides `same` here, where the body exists. If this
+        // step would replay a transcript the native session already holds byte
+        // for byte, the seed would duplicate it in Muse's history; send only
+        // the new turn instead. `live.seedHash` is re-read rather than reused:
+        // a rebuild above made it null, and a fresh native session holds
+        // nothing even when the body is identical. The chain still localizes
+        // every other case.
+        const fullSeedHash = seedFull ? seedIdentityFor(rendered.text) : null;
+        if (seedFull && live.seedHash !== null && fullSeedHash === live.seedHash) {
+          seedFull = false;
+          seedReason = "same";
+          rendered = EMPTY_RENDER;
+        }
+        // Admission comes before any state moves: a refused step must not
+        // consume the compaction, replace render memory, or mark the prompt
+        // seen. The estimate is unmeasured (see `planBudget`); an unknown
+        // window falls back to the legacy character caps instead of gating.
+        const bodyChars = seedFull ? rendered.text.length : turn.text.length;
+        const prependChars = live.preambleWouldPrepend(preamble) ? preamble.length + 2 : 0;
+        budget = planBudget({
+          limits: this.modelLimits(),
+          snapshot: live.muse.contextUsage,
+          deltaChars: bodyChars + prependChars,
+          toolSchemaChars: stableStringify(toolDefs).length,
+        });
+        if (!budget.admitted) {
+          throw new Error(
+            `Muse context budget has no room for output: ~${budget.estimatedInputTokens} input + ${budget.toolSchemaTokens} schema + ${budget.outputReserve} reserved output tokens do not fit the ${budget.windowTokens}-token window (basis: ${budget.basis})`,
+          );
+        }
         if (seedFull) {
           // The compaction is explained by this seed; do not reseed the next
           // user turn for the same event.
@@ -394,11 +612,22 @@ export class MuseLanguageModel implements LanguageModelV3 {
             direction: "full",
           });
         }
-        rendered = seedFull
-          ? this.render(options.prompt)
-          : { text: "", toolBlocks: 0, truncated: false };
+        if (seedFull && rendered.plan !== undefined) live.renderMemory = rendered.plan;
         const body = seedFull ? rendered.text : turn.text;
         const attachments = seedFull ? allImages(options.prompt) : turn.images;
+        if (seedFull) {
+          imageCount = attachments.length;
+          imageBytes = attachments.reduce((sum, image) => sum + base64ByteLength(image.data), 0);
+          seedIdentityHash = fullSeedHash;
+          seedBodyChars = rendered.text.length;
+        } else {
+          const probe = probeSeedIdentity();
+          seedIdentityHash = probe.identity;
+          seedBodyChars = probe.chars;
+        }
+        // The preamble is hashed in `seedSettings`, so the identity covers it
+        // once. Hashing the prepended string as well would make one field
+        // describe a different string than `renderedChars` (L4).
         const text = live.prependPreamble(preamble) && preamble.length > 0
           ? `${preamble}\n\n${body}`
           : body;
@@ -408,6 +637,7 @@ export class MuseLanguageModel implements LanguageModelV3 {
           await live.muse.startTurn({
             turnId,
             signal,
+            ...(steerProvenUnsent ? { afterProvenUnsentSteer: true } : {}),
             ...(effort === undefined ? {} : { reasoningEffort: effort }),
             message: {
               content: [
@@ -433,13 +663,116 @@ export class MuseLanguageModel implements LanguageModelV3 {
       }
     }
 
+    // What the delivered body cost, or `undefined` on a delta: a delta sends
+    // one turn, not a render, so its zeros must not read as "rendered, lost
+    // nothing".
+    const auditOk = seedFull ? audit(rendered).ok : undefined;
+    // Disclose out of band as well as in band. A starved cap can lose content
+    // with no room for a marker; the row and the notice carry the same counts
+    // so neither channel is the only evidence. The notice is never read back
+    // into a prompt (P-22).
+    if (seedFull && rendered.truncated) {
+      writeContextNotice({
+        atMs: Date.now(),
+        sessionID,
+        level: rendered.level ?? 0,
+        markers: rendered.markers,
+        turnsOmitted: rendered.turnsOmitted,
+        omittedBodyChars: rendered.omittedBodyChars,
+        charsOmitted: rendered.charsOmitted,
+        blocksDropped: rendered.blocksDropped,
+        budgetUnachievable: rendered.budgetUnachievable === true,
+        auditOk: auditOk === true,
+        actions: rendered.actions ?? [],
+      });
+    }
     live.promptLength = options.prompt.length;
+    live.markSeen();
     await this.registry.rememberTranscript(sessionID, fingerprints);
+    // A steered step never reached the admission block, so it still needs a
+    // plan for the row. It is not gated: the turn was already running.
+    const budgetForRow =
+      budget ??
+      planBudget({
+        limits: this.modelLimits(),
+        snapshot: live.muse.contextUsage,
+        deltaChars: seedFull ? rendered.text.length : (turn?.text.length ?? 0),
+        toolSchemaChars: stableStringify(toolDefs).length,
+      });
+    // Which layers form the request prefix. Recorded beside the byte hash so a
+    // cache bust can be attributed to a layer instead of a Merkle chain.
+    const systemHash = systemText.length > 0 ? sha256(systemText) : null;
+    const preambleHash = preamble.length > 0 ? sha256(preamble) : null;
+    const prefixKey = {
+      modelRequested: this.modelId,
+      // The host reports the effective model per completion on
+      // `session/tokenUsage` (`msp.d.ts:3007`), which arrives after this step
+      // is prepared. The registry fills `modelServed` from that same step's
+      // turn when it writes the row; this placeholder is never the requested
+      // id in disguise, because a requested id standing in for a served one is
+      // a false claim.
+      modelServed: null,
+      toolsHash: seedSettings.tools,
+      systemHash,
+      preambleHash,
+    };
+    // Whether this step delivered a turn. Only a delivered turn has a seed
+    // identity; `basis` says whether a previous identity existed to compare.
+    const sentBody = seedIdentityHash !== null;
+    const seedChanged = sentBody && previousSeedHash !== null
+      ? previousSeedHash !== seedIdentityHash
+      : undefined;
+    const seedBasis: "hash" | "reconciled" | undefined = sentBody
+      ? previousSeedHash !== null
+        ? "hash"
+        : "reconciled"
+      : undefined;
+    if (seedIdentityHash !== null) live.seedHash = seedIdentityHash;
     const stepStats = {
       renderedChars: (seedFull ? rendered.text : turn?.text ?? "").length,
       promptMessages: options.prompt.length,
       toolBlocks: rendered.toolBlocks,
       truncated: rendered.truncated,
+      truncationKind: rendered.truncationKind,
+      markers: rendered.markers,
+      charsOmitted: rendered.charsOmitted,
+      omittedBodyChars: rendered.omittedBodyChars,
+      blocksDropped: rendered.blocksDropped,
+      // A delta sends one turn, not a transcript, so no tool body was rewritten.
+      // `rendered` is already the empty render on that path; state it anyway so
+      // a future refactor cannot leak a full-seed count onto a delta step.
+      headerRewrites: seedFull ? rendered.headerRewrites : 0,
+      imageCount,
+      imageBytes,
+      // `budgetBasis` stays the coarse legacy/plan switch old rows used;
+      // `basis` names the rule and the two token fields carry the numbers.
+      budgetBasis: budgetForRow.basis === "legacy" ? ("legacy" as const) : ("plan" as const),
+      basis: budgetForRow.basis,
+      estimatedInputTokens: budgetForRow.estimatedInputTokens,
+      ...(budgetForRow.usedTokens === undefined ? {} : { usedTokens: budgetForRow.usedTokens }),
+      systemHash,
+      preambleHash,
+      seedHash: seedIdentityHash,
+      ...(seedBodyChars === undefined ? {} : { seedBodyChars }),
+      ...(seedFull
+        ? {
+            level: rendered.level,
+            actions: rendered.actions,
+            auditOk,
+            turnsOmitted: rendered.turnsOmitted,
+            seamMoved: rendered.seamMoved,
+            budgetUnachievable: rendered.budgetUnachievable,
+          }
+        : {}),
+      renderedCharsIncludesSchemas: false,
+      endpointShape: "msp" as const,
+      hostedTool: (options.tools ?? []).some((tool) => tool.type !== "function"),
+      ...(seedChanged === undefined ? {} : { seedChanged }),
+      ...(seedBasis === undefined ? {} : { seedBasis }),
+      ...(seedFull && verdict === "diverged"
+        ? { divergedAt: firstDivergence(previous, fingerprints) }
+        : {}),
+      prefixKey,
       hostFingerprint: this.registry.hostFingerprint,
       ...(admitMs === undefined ? {} : { admitMs }),
     };
@@ -487,12 +820,24 @@ export class MuseLanguageModel implements LanguageModelV3 {
    * makes the instruction a turn of its own; a failure here leaves the turn
    * active, and the caller falls back to steering, which is today's behaviour
    * rather than a new failure mode.
+   *
+   * The ack is a wait, not a fact. A host that accepted the interrupt and lost
+   * the ack still ends the turn, which the loop below observes; a host that
+   * answers nothing must not park the step. The same ack deadline as every
+   * other command bounds this wait, and a timeout leaves the turn active so
+   * the caller steers rather than starting a second turn.
    */
   private async closeCappedTurn(live: LiveSession): Promise<void> {
     const turnId = live.activeTurnId;
     if (!live.hasActiveTurn || turnId === null) return;
+    const deadline = live.muse.ackDeadlineMs ?? DEFAULT_ACK_DEADLINE_MS;
     try {
-      await live.muse.interruptTurn({ turnId });
+      await bounded(
+        live.muse.interruptTurn({ turnId }),
+        deadline,
+        undefined,
+        "turn/interrupt",
+      );
     } catch {
       return;
     }
@@ -513,6 +858,7 @@ export class MuseLanguageModel implements LanguageModelV3 {
   ): Promise<LanguageModelV3StreamResult> {
     const started = Date.now();
     const content: Array<{ type: "text"; text: string }> = [];
+    let skipped = 0;
     for (const message of options.prompt) {
       if (message.role !== "system" && message.role !== "user") continue;
       if (typeof message.content === "string") {
@@ -521,7 +867,19 @@ export class MuseLanguageModel implements LanguageModelV3 {
       }
       for (const part of message.content) {
         if (part.type === "text") content.push({ type: "text", text: part.text });
+        else skipped += 1;
       }
+    }
+    // A utility request carries text only, so an image or file in the prompt is
+    // lost before the model sees it. Name the loss once, in bounds: no bytes,
+    // no filename, no claim that the media was read or can be recovered from
+    // this request. The count is capped so repeated parts cannot grow the text.
+    if (skipped > 0) {
+      const shown = skipped > 99 ? "99+" : String(skipped);
+      content.push({
+        type: "text",
+        text: `[omitted: ${shown} attachment${skipped === 1 ? "" : "s"} not included in this request.]`,
+      });
     }
     void kind;
 

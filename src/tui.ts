@@ -1,5 +1,6 @@
 /**
- * The TUI half of the allowance warning.
+ * The TUI half of the out-of-band notices: the allowance warning and the
+ * context-integrity toast.
  *
  * A package's `./tui` part loads with its server part — "One entry loads every
  * part" — so this file needs no install step beyond the plugin the user already
@@ -7,10 +8,12 @@
  * subscribe-only, and v1's `client.tui.publish` has no v2 equivalent), so it
  * writes a notice beside the ledger and this part shows it.
  *
- * The notice is polled rather than pushed: the only channel between the halves
- * is the state directory, and a five-second read of one small file is cheaper
- * than a protocol the package does not have. A shown notice is removed, so a
- * TUI restart does not repeat a warning the person has already read.
+ * The notices are polled rather than pushed: the only channel between the
+ * halves is the state directory, and a five-second read of one small file is
+ * cheaper than a protocol the package does not have. A shown allowance notice
+ * is removed, so a TUI restart does not repeat a warning the person has already
+ * read; the context toast slot is removed after a successful show, while the
+ * persistent context notice stays as the record.
  *
  * The part is a plain object typed by the vendor's `Definition`, not a call to
  * `Plugin.define`: that helper is the identity function, and importing the
@@ -25,6 +28,11 @@ import {
   readAllowanceNotice,
   type AllowanceNotice,
 } from "./allowance.js";
+import {
+  clearContextToastNotice,
+  readContextToastNotice,
+  type ContextToastNotice,
+} from "./context-notice.js";
 
 /** The id the TUI half registers under. */
 export const TUI_PLUGIN_ID = "opencode-muse";
@@ -77,11 +85,49 @@ export function showAllowanceNotice(
   return true;
 }
 
+/** The line a user reads when the cap could not hold the session. */
+export function contextToastMessage(notice: ContextToastNotice): string {
+  return (
+    `The context cap could not be met: ${notice.charsOmitted} chars omitted across ` +
+    `${notice.turnsOmitted} turns. The session ledger keeps the full record.`
+  );
+}
+
+/**
+ * Show the pending context toast once and remove only that slot. Returns
+ * whether a toast was shown. A throwing toast leaves the slot for the next
+ * poll. The persistent `context-notice.json` is never deleted here: the toast
+ * is a delivery, not the record.
+ */
+export function showContextNotice(
+  surface: ToastSurface,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const notice: ContextToastNotice | null = readContextToastNotice(env);
+  if (notice === null) return false;
+  try {
+    surface.ui.toast.show({
+      title: "Muse context",
+      message: contextToastMessage(notice),
+      variant: "warning",
+      duration: 8_000,
+    });
+  } catch {
+    return false;
+  }
+  clearContextToastNotice(env);
+  return true;
+}
+
 export const plugin: Plugin.Definition = {
   id: TUI_PLUGIN_ID,
   setup(context) {
     showAllowanceNotice(context);
-    const timer = setInterval(() => showAllowanceNotice(context), NOTICE_POLL_MS);
+    showContextNotice(context);
+    const timer = setInterval(() => {
+      showAllowanceNotice(context);
+      showContextNotice(context);
+    }, NOTICE_POLL_MS);
     // A notice poll must never be the reason a process stays alive.
     timer.unref?.();
     return () => clearInterval(timer);

@@ -4,6 +4,32 @@
 
 ### Fixed
 
+- A replay never drops the system message. It is rendered first, whole, and is
+  not counted against the replay budget; the cap governs replayable history.
+  Previously a long final question could evict the instructions that govern the
+  turn.
+- `toolBlocks` and the harness note describe the transcript that was sent, not
+  the one assembled before the cap. A capped replay with no surviving tool block
+  no longer claims that authoritative results are present below.
+- Two tool calls or results that reuse an id with different content are kept,
+  the second under `id~2`, with a note naming the reuse. A literal replay
+  duplicate is still rendered once.
+- The harness note is dropped before any conversation content and is no longer
+  counted in `charsOmitted`, because losing framing loses no content.
+- A tool body can no longer close its own envelope. `</tool_result>`, `<tool_call`
+  and their whitespace variants are escaped to `&lt;…`, case-insensitively, so
+  tool output cannot end a block early and fabricate a turn. Ordinary `<` in
+  code and markup is left alone.
+- Clipping steps back off a split surrogate pair, so a truncated transcript is
+  always valid UTF-8 and cannot be rejected by a provider's encoder.
+- Tool-result images are no longer lost on a reseed. They are collected with
+  user attachments and named in the tool-result body, so the model can tell
+  which call produced the image.
+- A non-image attachment (PDF, audio, a URL reference, anything Muse cannot
+  forward) is named in the text instead of vanishing without a trace.
+- An empty tool result is `status="unknown"` with an explicit empty body, never
+  `status="ok"`.
+
 - A reseed keeps the newest user message when the transcript exceeds the replay
   budget. The renderer filled the budget from the start and dropped the tail, so
   a follow-up sent after a large, tool-heavy session disappeared and Muse
@@ -53,14 +79,17 @@
 
 ### Changed
 
-- The Muse SDK compile pin is 1.4.25 (was 1.4.24). The older SDK reported the
-  1.4.25 schema as a fingerprint mismatch (pinned `b7fb9137…`, served
+- The Muse SDK compile pin moved 1.4.24 → 1.4.25 → 1.4.28 and the
+  `@opencode/plugin` pin 2.3.2 → 2.4.6. Each older SDK reported the installed
+  CLI's schema as a fingerprint mismatch (1.4.24: pinned `b7fb9137…`, served
   `6bf51806…`), so `MUSE_STRICT_HOST=1` refused the installed CLI and
-  `bun run doctor` warned on every run. With 1.4.25 the fingerprint matches and
-  strict mode starts. The `@opencode/plugin` pin stays 2.3.2: the 2.4.2 type
-  surface adds only an experimental automation domain, tool codemode generics,
-  and a video attachment kind, none of which this plugin uses. The permission
-  domain is already in 2.3.2, so bumping would not change that surface either.
+  `bun run doctor` warned on every run. With 1.4.28 the fingerprint
+  (`ae5eb5f0…`) matches the installed Muse CLI 1.4.28 and strict mode starts
+  again. The 1.4.25 step also kept the plugin pin at 2.3.2 because the 2.4.2
+  type surface added only surface this plugin does not use; the 2.4.6 pin is a
+  clean compile against the live-tested host (OpenCode 2.4.6), verified by the
+  offline suite and a live smoke on 2026-12-08 (exact nonce; bridged `write`
+  and `shell` verified on disk).
 - `bun run doctor` prints the contributor mode the plugin will actually use.
   It used to echo the raw `MUSE_CONTRIBUTOR_MODE` string, so `yes` showed as
   `yes` while the plugin ran with it off; it now prints `on` or `off`.
@@ -87,6 +116,19 @@
   stay local: a Muse title measured 2,051 input tokens and 2.4 s per session
   over 10/10 turns, ten times the pre-registered cost bound, so no model-title
   path is offered.
+- A rendered transcript now tells the truth about truncation at every
+  granularity. Each clipped block gets a leading marker with the omitted
+  character count, and `truncated` is true whenever any marker was emitted, not
+  only when a whole block was dropped. The ledger records `truncationKind`,
+  `markers`, `charsOmitted`, `blocksDropped`, `imageCount`, and `imageBytes`.
+  The renderer now retains the newest suffix behind an omission ladder, keeps
+  the system prompt whole, treats a tool call and its result as one unit, and
+  escapes tool output that would close its own envelope.
+- The documentation now states loop ownership correctly: Muse runs the turn
+  loop; opencode executes the tools and owns permissions, transcript, and
+  history. The model-facing control prompt says the same. There is still no
+  API-key (BYOK) lane: an attestation denial fails the turn rather than
+  degrading to a key.
 
 ## 1.1.0
 

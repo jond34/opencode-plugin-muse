@@ -19,8 +19,68 @@ import { toolCallInputText, toolResultStatus, toolResultText } from "./transcrip
 
 export type Reconciliation = "same" | "compacted" | "diverged";
 
-function sha256(value: string): string {
+export function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+/**
+ * Deterministic JSON for hashing: object keys sorted at every depth, array
+ * order kept, `undefined` object values dropped. A schema's key order is not
+ * content, and hashing it as if it were turns a stable prefix into a false
+ * reseed.
+ */
+export function stableStringify(value: unknown): string {
+  if (value === undefined) return "null";
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record)
+    .filter((key) => record[key] !== undefined)
+    .sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`).join(",")}}`;
+}
+
+export interface SeedIdentityInput {
+  /** Exactly the text payload written to the wire for this step. */
+  readonly rendered: string;
+  readonly model: string;
+  /**
+   * Request-level settings the provider treats as prefix-affecting: effort,
+   * tool choice, and a hash of the tool schemas. `undefined` values are
+   * omitted so an absent setting and an empty string stay distinct.
+   */
+  readonly settings?: Readonly<Record<string, string | number | boolean | null | undefined>>;
+  /** Image payloads as sent; hashed, never stored. */
+  readonly images?: readonly { readonly mediaType: string; readonly data: string }[];
+}
+
+/** `<len>:<bytes>` makes a field boundary unforgeable by content. */
+function frame(value: string): string {
+  return `${value.length}:${value}`;
+}
+
+/**
+ * The reseed identity: one hash of the bytes a seed sends.
+ *
+ * A provider decides cache reuse on the rendered prefix, byte-for-byte for
+ * Anthropic and after rendering for OpenAI, so the unit is the wire body, not
+ * the message ids. Length framing means no separator can be forged by content;
+ * settings that change the prefix without touching the body are folded in.
+ * `fingerprintTranscript` remains the reconciliation chain ("which turn
+ * diverged"), never this decision.
+ */
+export function seedIdentity(input: SeedIdentityInput): string {
+  const fields: string[] = ["muse-seed-v1", input.model, input.rendered];
+  const settings = input.settings ?? {};
+  const keys = Object.keys(settings)
+    .filter((key) => settings[key] !== undefined)
+    .sort();
+  fields.push(String(keys.length));
+  for (const key of keys) fields.push(key, JSON.stringify(settings[key]) ?? "null");
+  const images = input.images ?? [];
+  fields.push(String(images.length));
+  for (const image of images) fields.push(image.mediaType, sha256(image.data));
+  return sha256(fields.map(frame).join(""));
 }
 
 function fileSignature(part: Record<string, unknown>): string | undefined {
@@ -39,21 +99,48 @@ function fileSignature(part: Record<string, unknown>): string | undefined {
  *
  * A text-only message contributes one role+content entry, as before. Every tool
  * call and result contributes its own entry at that message's position, keyed
- * by call id and content hash. Repeated ids count once, matching the renderer.
+ * by call id and content hash.
+ *
+ * Repeated ids follow the renderer's rule (`buildTurns` in `transcript.ts`): an
+ * identical repeat is dropped, a divergent repeat is kept under a deterministic
+ * alias (`id~2`, `id~3`, …). Tracking bare membership here instead would let the
+ * chain say "same" while the renderer keeps a body the native session never
+ * saw, so the delta would carry stale content. Prompts that contain divergent
+ * duplicate ids therefore fingerprint differently (and may reseed once) after
+ * this fix; that is the intended correction, not a regression.
  */
 export function fingerprintTranscript(prompt: LanguageModelV3Prompt): string[] {
   const fingerprints: string[] = [];
-  const seenCalls = new Set<string>();
-  const seenResults = new Set<string>();
+  const seenCalls = new Map<string, string>();
+  const seenResults = new Map<string, string>();
+
+  /** The renderer's alias rule: first free `id~N`, starting at 2. */
+  const aliasId = (id: string, seen: Map<string, string>): string => {
+    for (let index = 2; ; index += 1) {
+      const candidate = `${id}~${index}`;
+      if (!seen.has(candidate)) return candidate;
+    }
+  };
 
   const pushResult = (part: Record<string, unknown>): void => {
-    const id = typeof part.toolCallId === "string" ? part.toolCallId : "";
-    if (id.length > 0 && seenResults.has(id)) return;
-    if (id.length > 0) seenResults.add(id);
+    const rawId = typeof part.toolCallId === "string" ? part.toolCallId : "";
     const name = typeof part.toolName === "string" ? part.toolName : "";
     const output = part.output as LanguageModelV3ToolResultOutput | undefined;
     const status = toolResultStatus(output);
-    fingerprints.push(`tool-result:${id}:${name}:${status}:${sha256(toolResultText(output))}`);
+    const text = toolResultText(output);
+    let id = rawId;
+    if (rawId.length > 0) {
+      const prior = seenResults.get(rawId);
+      if (prior !== undefined) {
+        const signature = `${status}\u0000${text}`;
+        if (prior === signature) return;
+        id = aliasId(rawId, seenResults);
+        seenResults.set(id, signature);
+      } else {
+        seenResults.set(rawId, `${status}\u0000${text}`);
+      }
+    }
+    fingerprints.push(`tool-result:${id}:${name}:${status}:${sha256(text)}`);
   };
 
   for (const message of prompt) {
@@ -82,18 +169,28 @@ export function fingerprintTranscript(prompt: LanguageModelV3Prompt): string[] {
       const file = fileSignature(record);
       if (file !== undefined) chunks.push(file);
     }
-    const text = chunks.join("").trim();
+    const text = chunks.join("");
     if (text.length > 0) fingerprints.push(sha256(`${message.role}:${text}`));
 
     for (const part of message.content) {
       if (typeof part !== "object" || part === null) continue;
       const record = part as unknown as Record<string, unknown>;
       if (record.type === "tool-call") {
-        const id = typeof record.toolCallId === "string" ? record.toolCallId : "";
-        if (id.length > 0 && seenCalls.has(id)) continue;
-        if (id.length > 0) seenCalls.add(id);
+        const rawId = typeof record.toolCallId === "string" ? record.toolCallId : "";
         const name = typeof record.toolName === "string" ? record.toolName : "";
-        fingerprints.push(`tool-call:${id}:${name}:${sha256(toolCallInputText(record.input))}`);
+        const inputText = toolCallInputText(record.input);
+        let id = rawId;
+        if (rawId.length > 0) {
+          const prior = seenCalls.get(rawId);
+          if (prior !== undefined) {
+            if (prior === inputText) continue;
+            id = aliasId(rawId, seenCalls);
+            seenCalls.set(id, inputText);
+          } else {
+            seenCalls.set(rawId, inputText);
+          }
+        }
+        fingerprints.push(`tool-call:${id}:${name}:${sha256(inputText)}`);
         continue;
       }
       if (record.type === "tool-result") pushResult(record);
@@ -158,6 +255,27 @@ export function findCompactionFingerprint(
     }
   }
   return -1;
+}
+
+/**
+ * The index of the first position where the visible transcript changed.
+ *
+ * `reconcileTranscript` answers *whether* to reseed; this answers *where* the
+ * bytes stopped matching, which is what makes a reseed explainable after the
+ * fact. A prefix (the current chain starts with the previous one) has no
+ * divergence and returns `-1`, as does an empty previous chain.
+ */
+export function firstDivergence(
+  previous: readonly string[],
+  current: readonly string[],
+): number {
+  const shared = Math.min(previous.length, current.length);
+  for (let index = 0; index < shared; index += 1) {
+    if (previous[index] !== current[index]) return index;
+  }
+  // Every shared position matched. Growth is a prefix, not a divergence; a
+  // shorter chain is a rewind, and the loss starts where it ends.
+  return previous.length > current.length ? current.length : -1;
 }
 
 /**

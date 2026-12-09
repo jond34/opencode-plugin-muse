@@ -34,6 +34,12 @@ export interface StartTurnInput {
     /** Overrides the session tool bridge for this turn. */
     readonly toolBridge?: HarnessToolBridge;
     readonly signal?: AbortSignal;
+    /**
+     * This start follows a steer proven rejected before application. The
+     * adapter then sends `ifBusy: "steer"` and treats a `queued` ack as a
+     * failure: neither may create a silent second turn on a stale host.
+     */
+    readonly afterProvenUnsentSteer?: boolean;
 }
 export interface InterruptTurnInput {
     readonly turnId: string;

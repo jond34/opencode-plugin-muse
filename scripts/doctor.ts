@@ -68,6 +68,9 @@ interface Report {
   hooks: HookReport | null;
 }
 
+/** The same report, writable: the probe fills in fields the record started null. */
+type MutableHookReport = { -readonly [K in keyof HookReport]: HookReport[K] };
+
 /**
  * P1 A's caveat, in the doctor rather than in a gate. A plugin-origin hook is
  * allowed, but this host cannot see the approval that would make Muse run it.
@@ -526,7 +529,7 @@ function ledger(env: NodeJS.ProcessEnv): Check {
   return { id: "ledger", status: "ok", detail: `${redact(path)} (${rows} rows today: ${summary})` };
 }
 
-function trustState(env: NodeJS.ProcessEnv, root: string): HookReport {
+function trustState(env: NodeJS.ProcessEnv, root: string): MutableHookReport {
   const file = hooksFilePath(root);
   const exists = existsSync(file);
   const digest = hooksDigest(file);
@@ -584,7 +587,7 @@ async function probeHost(
       { workspaceRoot: root },
       { commandId: host.connection.mintCommandId() },
     );
-    const startedSession = (started?.session ?? {}) as Record<string, unknown>;
+    const startedSession = (started?.session ?? {}) as unknown as Record<string, unknown>;
     const sessionId = String(startedSession.sessionId ?? "");
     let hooks: HookRow[] | null = null;
     if (sessionId.length > 0) {

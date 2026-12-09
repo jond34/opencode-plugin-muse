@@ -1,4 +1,10 @@
-import type { LanguageModelV3FilePart, LanguageModelV3Prompt } from "@ai-sdk/provider";
+import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
+import {
+  filePartToImage,
+  toolResultImages,
+  unsupportedFileNotice,
+  type ImageAttachment,
+} from "./attachments.js";
 import { textOfContent } from "./shared.js";
 import { renderTranscript } from "./transcript.js";
 
@@ -11,10 +17,7 @@ import { renderTranscript } from "./transcript.js";
  * answer the calls Muse parked on.
  */
 
-export interface ImageAttachment {
-  readonly mediaType: string;
-  readonly data: string;
-}
+export type { ImageAttachment } from "./attachments.js";
 
 export interface ToolResult {
   readonly toolCallId: string;
@@ -27,37 +30,25 @@ export interface UserTurn {
   readonly images: ReadonlyArray<ImageAttachment>;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** Convert a `file` part to a Muse image part; non-images are ignored. */
-function filePartToImage(part: LanguageModelV3FilePart): ImageAttachment | undefined {
-  if (!part.mediaType.startsWith("image/")) return undefined;
-  if (part.data instanceof Uint8Array) {
-    return { mediaType: part.mediaType, data: Buffer.from(part.data).toString("base64") };
-  }
-  if (typeof part.data === "string") {
-    // AI SDK file data is base64; a data URL is also accepted.
-    const match = /^data:([^;,]+)?(?:;[^,]*)?;base64,(.+)$/is.exec(part.data.trim());
-    if (match) return { mediaType: match[1] || part.mediaType, data: match[2] };
-    return { mediaType: part.mediaType, data: part.data };
-  }
-  return undefined;
-}
-
 /** The last user message in the prompt, with its text and image attachments. */
 export function latestUserTurn(prompt: LanguageModelV3Prompt): UserTurn | undefined {
   for (let index = prompt.length - 1; index >= 0; index -= 1) {
     const message = prompt[index];
     if (!message || message.role !== "user") continue;
     const images: ImageAttachment[] = [];
+    const notices: string[] = [];
     for (const part of message.content) {
       if (part.type !== "file") continue;
       const image = filePartToImage(part);
-      if (image) images.push(image);
+      if (image) {
+        images.push(image);
+        continue;
+      }
+      const notice = unsupportedFileNotice(part);
+      if (notice !== undefined) notices.push(notice);
     }
-    return { text: textOfContent(message.content), images };
+    const text = [textOfContent(message.content), ...notices].filter((part) => part.length > 0).join("\n\n");
+    return { text, images };
   }
   return undefined;
 }
@@ -77,15 +68,30 @@ export function trailingInstruction(prompt: LanguageModelV3Prompt): UserTurn | u
   return text.length > 0 ? { text, images: [] } : undefined;
 }
 
-/** Image attachments across every user message, in order. */
+/**
+ * Image attachments across the whole prompt, in order.
+ *
+ * Both channels count. User attachments live in `file` parts; a tool result can
+ * carry images in a `content` output, and those are exactly the ones the first
+ * version missed — the host counts them in its own byte bound, so they do reach
+ * a provider prompt (D13).
+ */
 export function allImages(prompt: LanguageModelV3Prompt): ImageAttachment[] {
   const images: ImageAttachment[] = [];
   for (const message of prompt) {
-    if (message.role !== "user" || !Array.isArray(message.content)) continue;
+    if (!Array.isArray(message.content)) continue;
+    if (message.role === "user") {
+      for (const part of message.content) {
+        if (part.type !== "file") continue;
+        const image = filePartToImage(part);
+        if (image) images.push(image);
+      }
+      continue;
+    }
+    if (message.role !== "tool" && message.role !== "assistant") continue;
     for (const part of message.content) {
-      if (part.type !== "file") continue;
-      const image = filePartToImage(part);
-      if (image) images.push(image);
+      if (part.type !== "tool-result") continue;
+      images.push(...toolResultImages(part.output));
     }
   }
   return images;

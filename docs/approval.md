@@ -116,6 +116,12 @@ Muse-side finding, not a claim that the plugin maps a Muse approval.
   every dormant plugin.
 - **Recheck:** the next Muse minor after 1.4.25, or 2027-02-28 (the dependency
   review date), whichever is sooner.
+- **Status 2026-12-08:** the trigger has fired (the installed CLI is 1.4.28,
+  three patches past 1.4.25) and the E65/E65b recheck is owed. P1 A stands
+  meanwhile: the plugin still never approves inside its private config, and
+  `bun run doctor` currently reports no installed plugin handlers, so there is
+  no live handler for the gate to refuse. Re-run E65/E65b before treating the
+  hook findings as measured on 1.4.28.
 
 ## Why the plugin still uses `allowAll`
 

@@ -1,7 +1,13 @@
 import { statSync } from "node:fs";
-import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import {
+  cacheEpochOf,
+  calibrateCacheShare,
+  type CacheShareSource,
+  type CacheShareStep,
+} from "./context-budget.js";
 
 /**
  * A local token ledger.
@@ -40,8 +46,129 @@ export interface UsageEntry {
   readonly promptMessages?: number;
   /** Tool call/result blocks in the rendered body. */
   readonly toolBlocks?: number;
-  /** Whether the renderer dropped a tail block. */
+  /**
+   * True when bytes or turns were lost, whether or not a marker fit (L4b).
+   * A starved cap reads `truncated: true, markers: 0`.
+   */
   readonly truncated?: boolean;
+  /** What kind of loss the markers describe. */
+  readonly truncationKind?: "none" | "block" | "transcript" | "images" | "mixed";
+  /** Omission markers emitted, one per loss. */
+  readonly markers?: number;
+  /** Characters omitted, summed across every marker: the wire length. */
+  readonly charsOmitted?: number;
+  /**
+   * Source-body characters lost. Not the same quantity as `charsOmitted`: a
+   * marker's own text is wire bytes, not input the turn lost. This is what
+   * `truncated` is defined on.
+   */
+  readonly omittedBodyChars?: number;
+  /** Whole transcript blocks the cap dropped. */
+  readonly blocksDropped?: number;
+  /** Role headers rewritten inside tool bodies; a defense counter, not a loss. */
+  readonly headerRewrites?: number;
+  /** Images attached to the turn, across both channels. */
+  readonly imageCount?: number;
+  /** Raw (decoded) bytes of those images. */
+  readonly imageBytes?: number;
+  /**
+   * Coarse legacy switch, kept so rows written before the token basis existed
+   * still read. `plan` covers every non-legacy basis; `basis` names which one.
+   */
+  readonly budgetBasis?: "legacy" | "plan";
+  /**
+   * Which rule produced the replay budget: a valid host snapshot (`host`), the
+   * unmeasured class prior (`prior`), the fixed 120k/8k pair (`legacy`), or an
+   * explicit operator limit (`override`). Optional so old rows stay valid.
+   */
+  readonly basis?: "host" | "prior" | "legacy" | "override";
+  /**
+   * The pre-dispatch input estimate for this step, in tokens. A planning
+   * number, not a measurement: `input` is what the host billed, and neither is
+   * derived from `renderedChars`.
+   */
+  readonly estimatedInputTokens?: number;
+  /**
+   * The host's reported context high-water mark at admission, in tokens. It is
+   * the native session's context, never the sum of billed `input` calls.
+   */
+  readonly usedTokens?: number;
+  /** Eviction level of the full-seed render; absent on delta steps (L4c). */
+  readonly level?: number;
+  /**
+   * Calibrated cache-read share carried by this row: `cached / input` folded by
+   * the token-weighted EWMA in `context-budget.ts`. Not a chars/token slope and
+   * not window occupancy; `input` is the counted-once prompt total for the
+   * step. Absent on rows written before T8.
+   */
+  readonly ratio?: number;
+  /** Where `ratio` came from: a seed sample, an EWMA update, or the prior. */
+  readonly ratioSource?: CacheShareSource;
+  /** Sparse loss ledger: one entry per turn that lost source bytes (P-25). */
+  readonly actions?: readonly {
+    readonly turn: string;
+    readonly action: "clipped" | "dropped";
+    readonly chars: number;
+  }[];
+  /** The renderer's accounting verdict. Arithmetic, not accuracy or legibility. */
+  readonly auditOk?: boolean;
+  /** Whole turns dropped; carried by the gap marker, not by `actions`. */
+  readonly turnsOmitted?: number;
+  /** Whether the eviction seam moved relative to the previous render. */
+  readonly seamMoved?: boolean;
+  /** A loss was disclosed into a budget too small to hold the marker. */
+  readonly budgetUnachievable?: boolean;
+  /** sha256 of the system text. Never the text itself; used for E2 churn. */
+  readonly systemHash?: string | null;
+  /** sha256 of the agent/instruction preamble. Never the text itself. */
+  readonly preambleHash?: string | null;
+  /**
+   * The render identity of the transcript this step delivered: the hash of the
+   * body a fresh seed of the prompt would send, plus the settings that reach the
+   * provider prefix. It is recorded on delta steps too, because churn is a
+   * property of the whole conversation, not of the fragment on the wire. It is
+   * **not** a cache-hit predictor: providers key on things a byte hash cannot
+   * see. A re-sent body can still miss, and a new body can still hit.
+   */
+  readonly seedHash?: string | null;
+  /** Characters in the string `seedHash` hashed: the full-seed render. */
+  readonly seedBodyChars?: number;
+  /**
+   * Whether `renderedChars` counts the tool schemas. False today: the renderer
+   * emits their JSON bodies but the schema list travels beside the body, so the
+   * two counts describe different strings and must be read as such.
+   */
+  readonly renderedCharsIncludesSchemas?: boolean;
+  /** The wire shape this step used. `msp` is Muse's native session protocol. */
+  readonly endpointShape?: "messages" | "chat" | "responses" | "msp" | "unknown";
+  /** True when an offered tool was provider-hosted rather than a local function. */
+  readonly hostedTool?: boolean;
+  /**
+   * True when this step's `seedHash` differs from the session's previous one.
+   * Absent on a step that delivered no turn. `false` after a rebuild that
+   * re-sends identical bytes: the seed material did not change, even though the
+   * native session did. That is why it is a churn signal, not a hit predictor.
+   */
+  readonly seedChanged?: boolean;
+  /** Which rule produced the reconciliation verdict: hash equality, or the chain. */
+  readonly seedBasis?: "hash" | "reconciled";
+  /** Index of the first fingerprint that differed when this step reseeded. */
+  readonly divergedAt?: number;
+  /**
+   * The layers that form the request prefix, so a cache bust can be attributed
+   * without a Merkle chain. `seedHash` says "same bytes"; this says *which
+   * layer* moved. `modelServed` is nullable because the host's served-model
+   * field is optional: it is never the requested id in disguise. T8 uses this
+   * block for the cache epoch; a null served model means the row cannot be
+   * calibrated and falls back to the labelled prior.
+   */
+  readonly prefixKey?: {
+    readonly modelRequested: string;
+    readonly modelServed: string | null;
+    readonly toolsHash: string;
+    readonly systemHash: string | null;
+    readonly preambleHash: string | null;
+  };
   readonly hostFingerprint?: string | null;
   /** Wall ms from the `turn/start` send to its ack; includes a replay. Absent when the step steered. */
   readonly admitMs?: number;
@@ -194,12 +321,117 @@ export async function appendLedgerRow(
   }
 }
 
-/** Append one turn's usage. */
+/**
+ * Append one turn's usage. Before writing, enrich the row with the calibrated
+ * cache-read share and its provenance. The estimate is folded from the ledger's
+ * own prior rows, so it survives a process restart with no in-memory state.
+ *
+ * Rows written before T8 have no `ratio`; a caller that already computed one
+ * keeps it. The enrichment is additive: the turn's billed counters are never
+ * rewritten.
+ */
 export async function appendUsage(
   entry: UsageEntry,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
-  await appendLedgerRow(entry, env);
+  if (entry.ratio !== undefined) {
+    await appendLedgerRow(entry, env);
+    return;
+  }
+  const enriched = env.NODE_ENV === "test" ? entry : await withCacheShareRatio(entry, env);
+  await appendLedgerRow(enriched, env);
+}
+
+const LEDGER_FILE = /^usage-\d{4}-\d{2}-\d{2}\.jsonl$/;
+
+/**
+ * Read prior turn rows in append order. Files are sorted by their UTC date
+ * name, then lines kept as written. A torn tail is skipped, never treated as a
+ * reset of the other rows.
+ */
+async function readUsageHistory(env: NodeJS.ProcessEnv): Promise<Record<string, unknown>[]> {
+  let names: string[];
+  try {
+    names = await readdir(stateDirectory(env));
+  } catch {
+    return [];
+  }
+  const rows: Record<string, unknown>[] = [];
+  for (const name of names.filter((candidate) => LEDGER_FILE.test(candidate)).sort()) {
+    let raw: string;
+    try {
+      raw = await readFile(join(stateDirectory(env), name), "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of raw.split("\n")) {
+      if (line.trim().length === 0) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) continue;
+      const row = parsed as Record<string, unknown>;
+      if (typeof row.type === "string") continue;
+      if (typeof row.ts !== "string" || typeof row.kind !== "string") continue;
+      rows.push(row);
+    }
+  }
+  return rows;
+}
+
+function finiteOrNaN(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : Number.NaN;
+}
+
+function cacheShareStepOf(source: object): CacheShareStep {
+  const row = source as Record<string, unknown>;
+  const prefix = row.prefixKey as
+    | {
+        modelServed?: unknown;
+        toolsHash?: unknown;
+        systemHash?: unknown;
+        preambleHash?: unknown;
+      }
+    | null
+    | undefined;
+  const epochPrefix =
+    prefix !== null && prefix !== undefined && typeof prefix.toolsHash === "string"
+      ? {
+          modelServed: typeof prefix.modelServed === "string" ? prefix.modelServed : null,
+          toolsHash: prefix.toolsHash,
+          systemHash: typeof prefix.systemHash === "string" ? prefix.systemHash : null,
+          preambleHash: typeof prefix.preambleHash === "string" ? prefix.preambleHash : null,
+          ...(typeof row.endpointShape === "string" ? { endpointShape: row.endpointShape } : {}),
+          ...(typeof row.hostedTool === "boolean" ? { hostedTool: row.hostedTool } : {}),
+        }
+      : undefined;
+  return {
+    sessionID: typeof row.sessionID === "string" ? row.sessionID : "",
+    step: typeof row.step === "number" ? row.step : Number.NaN,
+    input: finiteOrNaN(row.input),
+    cached: finiteOrNaN(row.cached),
+    seed: typeof row.seed === "string" ? row.seed : undefined,
+    kind: typeof row.kind === "string" ? row.kind : undefined,
+    ...(typeof row.imageCount === "number" ? { imageCount: row.imageCount } : {}),
+    modelServed: epochPrefix?.modelServed ?? null,
+    epoch: cacheEpochOf(epochPrefix),
+  };
+}
+
+async function withCacheShareRatio(
+  entry: UsageEntry,
+  env: NodeJS.ProcessEnv,
+): Promise<UsageEntry> {
+  const history = await readUsageHistory(env);
+  const estimate = calibrateCacheShare(history.map(cacheShareStepOf), cacheShareStepOf(entry));
+  return {
+    ...entry,
+    ratio: estimate.ratio,
+    ratioSource: estimate.ratioSource,
+  };
 }
 
 function percentile(sorted: readonly number[], fraction: number): number {

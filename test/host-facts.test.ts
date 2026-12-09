@@ -58,8 +58,11 @@ describe("host facts", () => {
   test("a fingerprint warning is carried, never thrown", () => {
     const warning = {
       kind: "schemaFingerprintMismatch" as const,
+      tier: "additive" as const,
       pinned: "sha256:pinned",
       served: "sha256:served",
+      pinnedEpoch: 0,
+      servedEpoch: undefined,
       message: "schema advanced",
     };
     const facts = hostFactsFrom(initializeResult(), warning);

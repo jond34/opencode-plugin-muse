@@ -23,15 +23,17 @@ export function validateCapabilities(capabilities: HarnessCapabilities): string[
     "input",
     "identity",
   ];
+  // Reflection over a fixed contract: the groups are checked by name before a
+  // typed access, so the view is deliberately index-keyed, not `any`.
+  const reflective = capabilities as unknown as Record<string, unknown>;
   for (const group of groups) {
-    if (typeof (capabilities as Record<string, unknown>)[group] !== "object" ||
-        (capabilities as Record<string, unknown>)[group] === null) {
+    if (typeof reflective[group] !== "object" || reflective[group] === null) {
       errors.push(`capabilities.${group} is required`);
     }
   }
   if (errors.length > 0)
     return errors;
-  const candidate = capabilities as Record<string, Record<string, unknown>>;
+  const candidate = reflective as Record<string, Record<string, unknown>>;
   const booleanFields: Array<[string, unknown]> = [
     ["sessions.supportsModelSwitch", candidate.sessions.supportsModelSwitch],
     ["sessions.supportsResume", candidate.sessions.supportsResume],

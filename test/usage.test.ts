@@ -141,6 +141,82 @@ describe("usage accounting", () => {
     expect(terminalOf(events)).toMatchObject({ inputTokens: 100, outputTokens: 10, totalTokens: 110 });
   });
 
+  test("served identity comes from session/tokenUsage.modelId for that turn", async () => {
+    const usage = (modelId: string | null) => ({
+      method: "session/tokenUsage" as const,
+      params: {
+        turnId: "t1",
+        sessionId: "native-session",
+        modelId,
+        promptTokens: 100,
+        totalTokens: 110,
+        usage: { inputTokens: 100, outputTokens: 10, reasoningTokens: 0, cachedTokens: 0 },
+      },
+    });
+    const { session } = await replayFrames([
+      { method: "turn/started", params: { turnId: "t1", sessionId: "native-session" } },
+      usage("muse-served-1"),
+      usage("muse-served-1"),
+    ]);
+    expect(session.servedModelForTurn("t1")).toBe("muse-served-1");
+    // An unknown turn has no identity; nothing is carried across turns.
+    expect(session.servedModelForTurn("t2")).toBeNull();
+  });
+
+  test("two models inside one turn are ambiguous and stay null", async () => {
+    const { session } = await replayFrames([
+      { method: "turn/started", params: { turnId: "t1", sessionId: "native-session" } },
+      {
+        method: "session/tokenUsage",
+        params: {
+          turnId: "t1",
+          sessionId: "native-session",
+          modelId: "muse-served-1",
+          promptTokens: 100,
+          totalTokens: 110,
+          usage: { inputTokens: 100, outputTokens: 10, reasoningTokens: 0, cachedTokens: 0 },
+        },
+      },
+      {
+        method: "session/tokenUsage",
+        params: {
+          turnId: "t1",
+          sessionId: "native-session",
+          modelId: "muse-served-2",
+          promptTokens: 50,
+          totalTokens: 60,
+          usage: { inputTokens: 50, outputTokens: 10, reasoningTokens: 0, cachedTokens: 0 },
+        },
+      },
+    ]);
+    expect(session.servedModelForTurn("t1")).toBeNull();
+  });
+
+  test("a pre-schema null modelId is unreported, not an identity", async () => {
+    const { session } = await replayFrames([
+      { method: "turn/started", params: { turnId: "t1", sessionId: "native-session" } },
+      {
+        method: "session/tokenUsage",
+        params: {
+          turnId: "t1",
+          sessionId: "native-session",
+          modelId: null,
+          promptTokens: 100,
+          totalTokens: 110,
+          usage: { inputTokens: 100, outputTokens: 10, reasoningTokens: 0, cachedTokens: 0 },
+        },
+      },
+    ]);
+    expect(session.servedModelForTurn("t1")).toBeNull();
+  });
+
+  test("a captured host fixture names the served model per turn", async () => {
+    const { session } = await replayFixture("simple");
+    expect(session.servedModelForTurn("01a1ca16-36bb-7000-a26c-9585750b1528")).toBe(
+      "muse-spark-1.3",
+    );
+  });
+
   test("prices a turn from cumulative cost and sums billed prompt tokens", async () => {
     const report = (totalTokens: number, promptTokens: number, outputTokens: number, usd: number, partial = false) => ({
       method: "session/tokenUsage" as const,

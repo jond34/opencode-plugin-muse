@@ -17,6 +17,7 @@ import type {
 } from "./contract/index.js";
 import { HarnessError, nativeRef } from "./contract/index.js";
 import { MspError } from "@muse-code/sdk";
+import { isProvenUnsentSteerError, ProvenUnsentSteerError } from "./msp-error-decision.js";
 import type { HostDeathReason, MuseNotification, NotificationSink } from "./host.js";
 import { startToolBridgeServer, normalizeToolName, BRIDGE_MCP_SERVER_NAME, type ToolBridgeServer } from "./bridge.js";
 import { MUSE_CAPABILITIES } from "./capabilities.js";
@@ -224,14 +225,22 @@ export interface SessionHost {
 const WATCHDOG_INTERRUPT_BUDGET_MS = 2_000;
 
 /**
- * How long `turn/start` may go unanswered before the admission is unknown.
+ * How long a turn command may go unanswered before its admission is unknown.
  *
  * The wire sets no deadline of its own ("no local timeout", `connection.js`),
  * so without one a lost response parks the step forever. Thirty seconds is well
  * above any observed admission; nothing in the fixtures carries timing, so this
- * is a chosen bound rather than a measured one.
+ * is a chosen bound rather than a measured one. `turn/start`, `turn/steer`, and
+ * the capped-turn `turn/interrupt` all take it.
  */
-const DEFAULT_ACK_DEADLINE_MS = 30_000;
+export const DEFAULT_ACK_DEADLINE_MS = 30_000;
+
+/**
+ * How many completed turns keep their served-model identity. The registry asks
+ * for a turn's model as its terminal is handled; older entries are only useful
+ * for late lookups, so a small bound is enough.
+ */
+const SERVED_MODEL_TURNS_KEPT = 64;
 
 /**
  * Bound a promise by a deadline and an abort signal.
@@ -241,7 +250,12 @@ const DEFAULT_ACK_DEADLINE_MS = 30_000;
  * silence means. Its rejection is consumed by the `then` handler, so an
  * abandoned promise cannot raise an unhandled rejection later.
  */
-function bounded<T>(work: Promise<T>, ms: number, signal: AbortSignal | undefined): Promise<T> {
+export function bounded<T>(
+  work: Promise<T>,
+  ms: number,
+  signal: AbortSignal | undefined,
+  what = "turn/start",
+): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     let settled = false;
     const finish = (fn: () => void): void => {
@@ -251,9 +265,9 @@ function bounded<T>(work: Promise<T>, ms: number, signal: AbortSignal | undefine
       signal?.removeEventListener("abort", onAbort);
       fn();
     };
-    const onAbort = (): void => finish(() => reject(new Error("turn/start was cancelled")));
+    const onAbort = (): void => finish(() => reject(new Error(`${what} was cancelled`)));
     const timer = setTimeout(
-      () => finish(() => reject(new Error(`turn/start went unanswered for ${ms} ms`))),
+      () => finish(() => reject(new Error(`${what} went unanswered for ${ms} ms`))),
       ms,
     );
     timer.unref?.();
@@ -344,6 +358,16 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
   /** Last cumulative cost seen for this native session; deltas price a turn. */
   private lastCumulativeUsd: number | undefined;
   private lastContextUsage: ContextUsage | null = null;
+  /**
+   * Effective model per native turn, from `session/tokenUsage.modelId`.
+   *
+   * The field is per completion, so it identifies the completion that produced
+   * a turn's usage; it is not the selected alias. A turn whose completions
+   * reported two different models (or an explicit null) stores `null`: the
+   * turn's summed counters cannot honestly carry one model's identity. Bounded
+   * so a long session does not retain every turn.
+   */
+  private readonly servedModelByTurn = new Map<string, string | null>();
   private readonly pendingCompactions = new Map<string, Record<string, unknown>>();
   private readonly emittedCompactions = new Set<string>();
   private compactionCountValue = 0;
@@ -618,9 +642,27 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
     return this.nativeId;
   }
 
+  /** The host's command-ack bound, when it sets one. */
+  get ackDeadlineMs(): number | undefined {
+    return this.host.ackDeadlineMs;
+  }
+
   /** Latest `session/contextUsage` for this session, if the host sent one. */
   get contextUsage(): ContextUsage | null {
     return this.lastContextUsage;
+  }
+
+  /**
+   * The effective model the host reported for a native turn's completions.
+   *
+   * `session/tokenUsage.modelId` (`msp.d.ts:3007`) is the measured identity of
+   * the completion that produced the usage, so this answers "which model served
+   * that turn" without consulting the selected alias or a previous turn. Null
+   * means the host did not report one, reported conflicting ones, or the turn
+   * is unknown here — never a guess.
+   */
+  servedModelForTurn(nativeTurnId: string): string | null {
+    return this.servedModelByTurn.get(nativeTurnId) ?? null;
   }
 
   /** How many Muse-side compactions this session reported. */
@@ -798,6 +840,10 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
     const params: Record<string, unknown> = {
       sessionId: this.nativeId,
       ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+      // A start that follows a proven-unsent steer must never land as a silent
+      // second turn on a stale host: `queue` would do exactly that. `steer`
+      // folds the text into the still-live turn instead.
+      ...(input.afterProvenUnsentSteer ? { ifBusy: "steer" } : {}),
       input: toTurnInputParts(input.message),
     };
     let result: Record<string, unknown>;
@@ -854,16 +900,21 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
     // the turn that will carry this input, so adopting that id is honest: this
     // adapter does not queue behind a live turn (the guard above refuses that),
     // so the queued turn is this one starting late.
-    if (disposition === "queued" && acked !== undefined) {
+    // On an ordinary start `queued` is adopted; after a proven-unsent steer it
+    // is a failure, because a stale host that queues this input would deliver
+    // the same text as a second, later turn with no error to expose it.
+    const queuedAfterSteer = input.afterProvenUnsentSteer === true && disposition === "queued";
+    if (!queuedAfterSteer && disposition === "queued" && acked !== undefined) {
       // Fall through: the mapping below adopts `acked` as this turn's id.
-    } else if (disposition !== "started" || result?.startedNewTurn === false) {
+    } else if (queuedAfterSteer || disposition !== "started" || result?.startedNewTurn === false) {
       if (this.hostToNative.get(input.turnId) === commandId) this.hostToNative.delete(input.turnId);
       if (this.nativeToHost.get(commandId) === input.turnId) this.nativeToHost.delete(commandId);
       this.assumedTurnIds.delete(commandId);
       const reserved = this.turns.get(input.turnId);
       if (reserved !== undefined && !reserved.terminal) this.turns.delete(input.turnId);
-      const absorbed =
-        disposition === "queued"
+      const absorbed = queuedAfterSteer
+        ? `queued this input after a proven-unsent steer (${acked ?? "not yet named"}); no second turn was started`
+        : disposition === "queued"
           ? `queued this input for a later turn (${acked ?? "not yet named"})`
           : disposition === "steered"
             ? `absorbed this input into turn ${acked ?? "already running"}`
@@ -871,7 +922,7 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
       throw new HarnessError({
         code: "unsupported",
         adapterId: ADAPTER_ID,
-        retryable: true,
+        retryable: !queuedAfterSteer,
         message: `Muse ${absorbed}; this adapter runs one turn at a time, so steer instead`,
       });
     }
@@ -1149,7 +1200,7 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
     );
   }
 
-  async steerTurn(input: SteerTurnInput): Promise<void> {
+  async steerTurn(input: SteerTurnInput, signal?: AbortSignal): Promise<void> {
     this.assertOpen();
     const nativeTurnId = this.nativeTurnId(input.turnId);
     if (nativeTurnId === undefined) {
@@ -1159,15 +1210,39 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
         message: `Unknown turn ${input.turnId}`,
       });
     }
-    await this.host.connection.command(
-      "turn/steer",
-      {
-        sessionId: this.nativeId,
-        expectedTurnId: nativeTurnId,
-        ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
-        input: toTurnInputParts(input.message),
-      },
-    );
+    // The ack is the only evidence that the steer was admitted, and the wire
+    // sets no deadline. Leaving it unbounded would park the step for the life
+    // of an open transport. The bound makes the silence a failure the caller
+    // can classify; it does not license a replay, because a timed-out steer
+    // may already carry the input.
+    const commandId = this.host.connection.mintCommandId();
+    try {
+      await bounded(
+        this.host.connection.command(
+          "turn/steer",
+          {
+            sessionId: this.nativeId,
+            expectedTurnId: nativeTurnId,
+            ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+            input: toTurnInputParts(input.message),
+          },
+          { commandId },
+        ),
+        this.host.ackDeadlineMs ?? DEFAULT_ACK_DEADLINE_MS,
+        signal,
+        "turn/steer",
+      );
+    } catch (error) {
+      // Widen the narrow allowlist into a marker the language layer can act on.
+      // Every other failure — including a `commandRejected` with an
+      // uncertainty field or a different/missing command id — is rethrown
+      // unchanged so the caller keeps the active turn and fails closed. No
+      // steer is ever replayed here.
+      if (error instanceof MspError && isProvenUnsentSteerError(error, commandId)) {
+        throw new ProvenUnsentSteerError(error);
+      }
+      throw error;
+    }
   }
 
   async respondToRequest(input: HarnessRequestResponse): Promise<void> {
@@ -1569,6 +1644,10 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
   private onTurnStarted(params: Record<string, unknown>): void {
     const nativeTurnId = typeof params.turnId === "string" ? params.turnId : undefined;
     if (nativeTurnId === undefined) return;
+    // A resumed host can replay frames from before the resume. Clear any
+    // identity already recorded under this id so a report from an earlier life
+    // cannot be attributed to the turn starting now.
+    this.servedModelByTurn.delete(nativeTurnId);
     const hostTurnId = this.resolveTurnId(nativeTurnId, params.commandId);
     const existing = this.turns.get(hostTurnId);
     if (existing && existing.turn.status !== "pending") return;
@@ -1642,6 +1721,7 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
     this.hostToNative.delete(hostTurnId);
     this.assumedTurnIds.delete(nativeTurnId);
     this.turnUsage.delete(nativeTurnId);
+    this.servedModelByTurn.delete(nativeTurnId);
     // Same rule as the watchdog: an admitted turn the host is waiting on must
     // get its terminal, not be retired silently as a reservation that never
     // reached anyone. A queued ack was announced to opencode as the turn that
@@ -1660,9 +1740,36 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
     );
   }
 
+  /**
+   * Record one completion's effective model against its native turn.
+   *
+   * Only a non-empty string is an identity. Two different strings on one turn,
+   * or an explicit pre-schema `null`, make the turn's aggregate unattributable
+   * and store `null`.
+   */
+  private noteServedModel(nativeTurnId: string, modelId: unknown): void {
+    if (modelId === null) {
+      this.servedModelByTurn.set(nativeTurnId, null);
+      return;
+    }
+    if (typeof modelId !== "string" || modelId.length === 0) return;
+    const known = this.servedModelByTurn.get(nativeTurnId);
+    if (known === undefined) {
+      this.servedModelByTurn.set(nativeTurnId, modelId);
+      while (this.servedModelByTurn.size > SERVED_MODEL_TURNS_KEPT) {
+        const oldest = this.servedModelByTurn.keys().next().value;
+        if (oldest === undefined) break;
+        this.servedModelByTurn.delete(oldest);
+      }
+      return;
+    }
+    if (known !== modelId) this.servedModelByTurn.set(nativeTurnId, null);
+  }
+
   private onTokenUsage(params: Record<string, unknown>): void {
     const nativeTurnId = typeof params.turnId === "string" ? params.turnId : undefined;
     if (nativeTurnId === undefined) return;
+    this.noteServedModel(nativeTurnId, params.modelId);
     const breakdown = toTokenUsage(params.usage);
     const promptTokens = typeof params.promptTokens === "number" ? params.promptTokens : undefined;
     const totalTokens = typeof params.totalTokens === "number" ? params.totalTokens : undefined;
